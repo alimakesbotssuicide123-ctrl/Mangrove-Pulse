@@ -1,0 +1,6 @@
+{
+  "name": "Mangrove Watch",
+  "description": "Mobile-first bilingual citizen reporting app supporting mangrove conservation in Al Dhafra, UAE.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
