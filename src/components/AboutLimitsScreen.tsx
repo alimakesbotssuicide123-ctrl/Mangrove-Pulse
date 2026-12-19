@@ -52,7 +52,7 @@ export function AboutLimitsScreen({
                   severity={item.tier}
                   label={t.severity[item.tier]}
                 />
-                <span className="text-sm font-semibold text-teal-950 tabular-nums">
+                <span dir="auto" className="text-sm font-semibold text-teal-950 tabular-nums">
                   {item.range}
                 </span>
               </div>
@@ -82,7 +82,7 @@ export function AboutLimitsScreen({
               key={item.label}
               className="py-3.5 first:pt-1 last:pb-1 flex items-start gap-3 sm:gap-4"
             >
-              <span className="w-11 sm:w-12 shrink-0 text-base font-bold text-teal-800 tabular-nums">
+              <span dir="ltr" className="w-11 sm:w-12 shrink-0 text-base font-bold text-teal-800 tabular-nums">
                 {item.weight}
               </span>
               <div className="space-y-0.5 min-w-0">

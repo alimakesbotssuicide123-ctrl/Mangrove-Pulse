@@ -54,7 +54,7 @@ export function formatReportTimestamp(iso: string, language: Language): string {
   if (Number.isNaN(date.getTime())) {
     return iso;
   }
-  const locale = language === 'ar' ? 'ar-AE' : 'en-AE';
+  const locale = language === 'ar' ? 'ar-AE-u-nu-latn' : 'en-AE';
   return new Intl.DateTimeFormat(locale, {
     year: 'numeric',
     month: 'short',

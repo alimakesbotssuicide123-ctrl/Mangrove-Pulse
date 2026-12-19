@@ -327,7 +327,8 @@ export function buildZoneFallbackExplanation(
   const anomSign = risk.sameMonthAnomalyDelta > 0 ? '+' : '';
 
   if (language === 'ar') {
-    return `سجلت منطقة ${zoneName} مؤشر خطورة ${risk.totalScore} من 100 حتى ${risk.latestDate}، مع متوسط NDVI أخير ${risk.latestNdvi.toFixed(2)} وتغير اتجاه ${ndviSign}${risk.ndviTrendDelta.toFixed(3)} وفارق سنوي ${anomSign}${risk.sameMonthAnomalyDelta.toFixed(3)} مقارنة بشهر ${risk.baselineDate ?? risk.latestDate}. بلغت درجة القرب من التطوير ${risk.developmentScore} من 100 مع وزن بلاغات مجتمعية ${risk.linkedReports90dCount} (${risk.linkedReports90dRawCount} بلاغات مهددة خلال آخر 90 يوماً).`;
+    const ltr = (value: string | number) => `\u2066\u200E${value}\u200E\u2069`;
+    return `سجلت منطقة ${zoneName} مؤشر خطورة ${ltr(risk.totalScore)} من 100 حتى ${ltr(risk.latestDate)}، مع متوسط NDVI أخير ${ltr(risk.latestNdvi.toFixed(2))} وتغير اتجاه ${ltr(`${ndviSign}${risk.ndviTrendDelta.toFixed(3)}`)} وفارق سنوي ${ltr(`${anomSign}${risk.sameMonthAnomalyDelta.toFixed(3)}`)} مقارنة بشهر ${ltr(risk.baselineDate ?? risk.latestDate)}. بلغت درجة القرب من التطوير ${ltr(risk.developmentScore)} من 100 مع وزن بلاغات مجتمعية ${ltr(risk.linkedReports90dCount)} (${ltr(risk.linkedReports90dRawCount)} بلاغات مهددة خلال آخر 90 يوماً).`;
   }
 
   return `${zoneName} has a screening risk score of ${risk.totalScore}/100 as of ${risk.latestDate}, with latest NDVI at ${risk.latestNdvi.toFixed(2)} (trend ${ndviSign}${risk.ndviTrendDelta.toFixed(3)}, same-month anomaly ${anomSign}${risk.sameMonthAnomalyDelta.toFixed(3)} vs ${risk.baselineDate ?? risk.latestDate}). Development proximity is ${risk.developmentScore}/100 with ${risk.linkedReports90dRawCount} threat report(s) (severity-weighted ${risk.linkedReports90dCount}) in the last 90 days.`;

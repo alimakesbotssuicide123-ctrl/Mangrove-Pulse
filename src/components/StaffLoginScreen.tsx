@@ -79,7 +79,7 @@ export function StaffLoginScreen({
               {currentUser.displayName}
             </h1>
             <p className="text-xs text-teal-900/70">
-              @{currentUser.username} · {t.staffLogin.signedInRole[currentUser.role]}
+              <span dir="ltr" className="inline-block">@{currentUser.username}</span> · {t.staffLogin.signedInRole[currentUser.role]}
             </p>
           </div>
         </div>

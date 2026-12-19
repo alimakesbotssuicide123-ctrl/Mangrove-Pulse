@@ -180,7 +180,10 @@ export function AdminPrivacySection({
                       {report.assessment.issue} · {report.location.label}
                     </div>
                     <div className="text-[11px] text-teal-900/65 font-mono truncate">
-                      {copy.reportIdPrefix}: {report.id}
+                      {copy.reportIdPrefix}:{' '}
+                      <span dir="ltr" className="inline-block">
+                        {report.id}
+                      </span>
                     </div>
                     <div className="text-[11px] text-teal-900/65 tabular-nums">
                       {formatReportTimestamp(report.createdAt, language)} ·{' '}

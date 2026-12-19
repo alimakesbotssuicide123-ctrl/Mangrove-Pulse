@@ -213,7 +213,9 @@ export function AiResultScreen({
                   data-testid="result-report-id"
                   className="mt-1 font-mono text-xs sm:text-sm text-teal-950 break-all"
                 >
-                  {report.id}
+                  <span dir="ltr" className="inline-block">
+                    {report.id}
+                  </span>
                 </dd>
                 <p className="mt-1 text-xs text-teal-900/70">
                   {privacy.submissionNotice.reportIdHint}

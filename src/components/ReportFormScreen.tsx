@@ -302,7 +302,10 @@ export function ReportFormScreen({
               <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-800 tabular-nums">
                 <MapPin className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>
-                  {t.reportForm.gpsCaptured} ({coords.lat.toFixed(4)}, {coords.lng.toFixed(4)})
+                  {t.reportForm.gpsCaptured}{' '}
+                  <span dir="ltr" className="inline-block tabular-nums">
+                    ({coords.lat.toFixed(4)}, {coords.lng.toFixed(4)})
+                  </span>
                 </span>
               </span>
               <button

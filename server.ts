@@ -60,7 +60,7 @@ import type {
 
 type ReportActionOutcome =
   | { status: 200; report: MangroveReport }
-  | { status: 400 | 404; error: string };
+  | { status: 400 | 403 | 404; error: string };
 
 type UserCreateOutcome =
   | { status: 201; user: StoredUser }
@@ -157,6 +157,10 @@ function getClientIp(req: Request): string {
 
 function isValidRecordId(id: string): boolean {
   return typeof id === 'string' && id.length > 0 && id.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(id);
+}
+
+function isSampleReportRecord(report: Pick<MangroveReport, 'id' | 'isSample'>): boolean {
+  return Boolean(report.isSample || report.id.startsWith('sample-'));
 }
 
 export async function createApp(options: ServerOptions = {}) {
@@ -327,10 +331,14 @@ export async function createApp(options: ServerOptions = {}) {
     };
   }
 
-  function requireDemoModeEnabled(_req: Request, res: Response, next: NextFunction) {
+  function canAccessSampleReports(res: Response): boolean {
     const user = res.locals.user as StoredUser | undefined;
     const payload = res.locals.authPayload as AuthTokenPayload | undefined;
-    if (!user || !payload || !isDemoEnabledForSession(user, payload)) {
+    return Boolean(user && payload && isDemoEnabledForSession(user, payload));
+  }
+
+  function requireDemoModeEnabled(_req: Request, res: Response, next: NextFunction) {
+    if (!canAccessSampleReports(res)) {
       res.status(403).json({ error: 'Demo Data mode is currently OFF.' });
       return;
     }
@@ -483,6 +491,10 @@ export async function createApp(options: ServerOptions = {}) {
         res.status(404).json({ error: 'Report not found.' });
         return;
       }
+      if (isSampleReportRecord(found) && !canAccessSampleReports(res)) {
+        res.status(403).json({ error: 'Demo Data mode is required to access sample reports.' });
+        return;
+      }
       res.json({ photoDataUrl: found.photoDataUrl });
     } catch (err) {
       handleStorageError(res, 'GET /api/reports/:id/photo', err);
@@ -533,6 +545,12 @@ export async function createApp(options: ServerOptions = {}) {
         if (index === -1) {
           return { next: current, result: { status: 404, error: 'Report not found.' } };
         }
+        if (isSampleReportRecord(current[index]) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403 as const, error: 'Demo Data mode is required to modify sample reports.' },
+          };
+        }
         const outcome = toggleReportResponder(current[index], user);
         if (!outcome.ok) {
           return { next: current, result: { status: 400 as const, error: outcome.error } };
@@ -570,6 +588,12 @@ export async function createApp(options: ServerOptions = {}) {
         if (index === -1) {
           return { next: current, result: { status: 404, error: 'Report not found.' } };
         }
+        if (isSampleReportRecord(current[index]) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403 as const, error: 'Demo Data mode is required to modify sample reports.' },
+          };
+        }
         const outcome = setReportVerification(current[index], statusValue, user);
         if (!outcome.ok) {
           return { next: current, result: { status: 400 as const, error: outcome.error } };
@@ -606,6 +630,12 @@ export async function createApp(options: ServerOptions = {}) {
         if (index === -1) {
           return { next: current, result: { status: 404, error: 'Report not found.' } };
         }
+        if (isSampleReportRecord(current[index]) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403 as const, error: 'Demo Data mode is required to modify sample reports.' },
+          };
+        }
         const outcome = clearReportRecord(current[index], user, body?.note);
         if (!outcome.ok) {
           return { next: current, result: { status: 400 as const, error: outcome.error } };
@@ -638,6 +668,12 @@ export async function createApp(options: ServerOptions = {}) {
         const index = current.findIndex((r) => r.id === req.params.id);
         if (index === -1) {
           return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        if (isSampleReportRecord(current[index]) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403 as const, error: 'Demo Data mode is required to modify sample reports.' },
+          };
         }
         const reopened = reopenReportRecord(current[index]);
         const next = [
@@ -690,6 +726,12 @@ export async function createApp(options: ServerOptions = {}) {
             result: { status: 404, error: 'Report not found.' },
           };
         }
+        if (isSampleReportRecord(current[index]) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403, error: 'Demo Data mode is required to modify sample reports.' },
+          };
+        }
         const updated = updateReportPrivacyFields(current[index], {
           note: typeof body?.note === 'string' ? body.note : undefined,
           locationLabel:
@@ -728,12 +770,22 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
     try {
-      const deleted = await store.mutateReports<boolean>((current) => {
-        const { found, next } = deleteReportById(current, req.params.id);
-        return { next, result: found };
+      const outcome = await store.mutateReports<{ status: 200 | 403 | 404; error?: string }>((current) => {
+        const target = current.find((r) => r.id === req.params.id);
+        if (!target) {
+          return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        if (isSampleReportRecord(target) && !canAccessSampleReports(res)) {
+          return {
+            next: current,
+            result: { status: 403, error: 'Demo Data mode is required to delete sample reports.' },
+          };
+        }
+        const { next } = deleteReportById(current, req.params.id);
+        return { next, result: { status: 200 } };
       });
-      if (!deleted) {
-        res.status(404).json({ error: 'Report not found.' });
+      if (outcome.status !== 200) {
+        res.status(outcome.status).json({ error: outcome.error });
         return;
       }
       res.json({ ok: true, deletedId: req.params.id });

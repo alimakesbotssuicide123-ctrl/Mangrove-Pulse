@@ -201,4 +201,9 @@ test('buildZoneRanking and getTopRiskFactors sort zones and risk drivers correct
   const explanation = buildZoneFallbackExplanation(top.zone, top.risk, 'en');
   assert.ok(explanation.includes(String(top.risk.totalScore)));
   assert.ok(explanation.includes(top.risk.latestDate));
+
+  const arExplanation = buildZoneFallbackExplanation(top.zone, top.risk, 'ar');
+  assert.ok(arExplanation.includes(`\u2066\u200E${top.risk.latestDate}\u200E\u2069`));
+  assert.ok(arExplanation.includes(`\u2066\u200E${top.risk.totalScore}\u200E\u2069`));
+  assert.doesNotMatch(arExplanation, /[\u0660-\u0669\u06F0-\u06F9]/);
 });

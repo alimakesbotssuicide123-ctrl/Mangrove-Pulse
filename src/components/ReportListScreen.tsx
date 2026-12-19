@@ -336,7 +336,9 @@ export function ReportListScreen({
 
                     {isStaff && (
                       <p className="text-[11px] text-teal-900/60 font-mono truncate">
-                        ID: {report.id}
+                        <span dir="ltr" className="inline-block">
+                          ID: {report.id}
+                        </span>
                       </p>
                     )}
                   </div>

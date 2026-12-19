@@ -84,13 +84,13 @@ export function PriorityListScreen({
                 >
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                      <span className="text-xs font-bold text-teal-700 tabular-nums">
+                      <span dir="ltr" className="inline-block text-xs font-bold text-teal-700 tabular-nums">
                         {String(idx + 1).padStart(2, '0')}.
                       </span>
                       <span className="text-sm sm:text-base font-semibold text-teal-950">
                         {zoneName}
                       </span>
-                      <span className="text-xs font-bold text-teal-900/80 tabular-nums">
+                      <span dir="ltr" className="inline-block text-xs font-bold text-teal-900/80 tabular-nums">
                         ({risk.totalScore}/100)
                       </span>
                     </div>
@@ -128,7 +128,7 @@ export function PriorityListScreen({
                 <div className="flex items-start justify-between gap-2.5">
                   <div className="space-y-1.5 min-w-0 flex-1">
                     <div className="flex items-baseline gap-2">
-                      <span className="text-xs font-bold text-teal-700 tabular-nums shrink-0">
+                      <span dir="ltr" className="inline-block text-xs font-bold text-teal-700 tabular-nums shrink-0">
                         {rankNum}.
                       </span>
                       <h2 className="text-base sm:text-lg font-semibold text-teal-950 leading-snug">
@@ -137,7 +137,7 @@ export function PriorityListScreen({
                     </div>
                     <p className="inline-flex items-center gap-1.5 text-xs text-teal-900/65 tabular-nums">
                       <MapPin className="h-3.5 w-3.5 text-teal-700 shrink-0" aria-hidden="true" />
-                      <span>
+                      <span dir="ltr" className="inline-block tabular-nums">
                         {zone.lat.toFixed(3)}, {zone.lng.toFixed(3)}
                       </span>
                     </p>
@@ -168,14 +168,16 @@ export function PriorityListScreen({
                       <span className="block text-[11px] text-teal-900/65 sm:max-w-[160px] leading-snug">
                         {t.priority.scoreLabel}
                       </span>
-                      <span className="text-2xl font-bold text-teal-950">
-                        {risk.totalScore}
+                      <span dir="ltr" className="inline-block tabular-nums">
+                        <span className="text-2xl font-bold text-teal-950">
+                          {risk.totalScore}
+                        </span>
+                        <span className="text-xs text-teal-900/60">/100</span>
                       </span>
-                      <span className="text-xs text-teal-900/60">/100</span>
                     </div>
                     <div>
                       <span className="block text-teal-900/60">{t.priority.latestNdvi}</span>
-                      <span className="text-sm font-semibold text-teal-950">
+                      <span dir="ltr" className="inline-block text-sm font-semibold text-teal-950 tabular-nums">
                         {risk.latestNdvi.toFixed(2)}
                       </span>
                     </div>

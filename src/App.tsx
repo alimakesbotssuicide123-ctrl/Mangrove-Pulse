@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AboutLimitsScreen } from './components/AboutLimitsScreen.tsx';
 import { AdminScreen } from './components/AdminScreen.tsx';
 import { AiResultScreen } from './components/AiResultScreen.tsx';
@@ -73,6 +73,10 @@ export default function App() {
     null
   );
 
+  const sessionEpochRef = useRef(0);
+  const demoToggleSeqRef = useRef(0);
+  const reportsRequestIdRef = useRef(0);
+
   const t = TRANSLATIONS[language];
   const isAdmin = currentUser?.role === 'admin';
   const canAccessDemo = isAdmin && demoEnabled;
@@ -104,32 +108,45 @@ export default function App() {
   }, [language]);
 
   const fetchReports = useCallback(async (tokenToUse: string) => {
+    const requestId = ++reportsRequestIdRef.current;
     setIsLoadingReports(true);
     setReportsLoadError(false);
     try {
       const res = await fetch('/api/reports', {
         headers: tokenToUse ? { Authorization: `Bearer ${tokenToUse}` } : {},
       });
+      if (requestId !== reportsRequestIdRef.current) return;
       if (!res.ok) {
         setReportsLoadError(true);
         return;
       }
       const data = (await res.json()) as { reports?: MangroveReport[] };
+      if (requestId !== reportsRequestIdRef.current) return;
       if (Array.isArray(data.reports)) {
         setReports(data.reports);
       }
     } catch {
+      if (requestId !== reportsRequestIdRef.current) return;
       setReportsLoadError(true);
     } finally {
-      setIsLoadingReports(false);
+      if (requestId === reportsRequestIdRef.current) {
+        setIsLoadingReports(false);
+      }
     }
   }, []);
 
   const clearSession = useCallback(() => {
+    sessionEpochRef.current += 1;
+    demoToggleSeqRef.current += 1;
+    reportsRequestIdRef.current += 1;
     setAuthToken('');
     setCurrentUser(null);
     setDemoEnabled(false);
     setDemoZones([]);
+    setReports((prev) => prev.filter((r) => !r.isSample && !r.id.startsWith('sample-')));
+    setLatestReport((prev) =>
+      prev && (prev.isSample || prev.id.startsWith('sample-')) ? null : prev
+    );
     try {
       window.sessionStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
     } catch {
@@ -144,6 +161,8 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const token = authToken;
+    const epochAtStart = sessionEpochRef.current;
+    const toggleSeqAtStart = demoToggleSeqRef.current;
     fetch('/api/auth/me', {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     })
@@ -155,7 +174,7 @@ export default function App() {
           demoEnabled?: boolean;
           privacyContactEmail?: string | null;
         }) => {
-          if (!active) return;
+          if (!active || epochAtStart !== sessionEpochRef.current) return;
           setLoginEnabled(data.loginEnabled !== false);
           setPrivacyContactEmail(
             typeof data.privacyContactEmail === 'string' && data.privacyContactEmail.trim()
@@ -164,9 +183,11 @@ export default function App() {
           );
           if (data.user) {
             setCurrentUser(data.user);
-            setDemoEnabled(
-              data.user.role === 'admin' && Boolean(data.demoEnabled)
-            );
+            if (toggleSeqAtStart === demoToggleSeqRef.current) {
+              setDemoEnabled(
+                data.user.role === 'admin' && Boolean(data.demoEnabled)
+              );
+            }
           } else {
             setCurrentUser(null);
             setDemoEnabled(false);
@@ -259,10 +280,14 @@ export default function App() {
   }
 
   function handleLoginSuccess(token: string, user: PublicUser) {
+    sessionEpochRef.current += 1;
+    demoToggleSeqRef.current += 1;
+    reportsRequestIdRef.current += 1;
     setAuthToken(token);
     setCurrentUser(user);
     setDemoEnabled(false);
     setDemoZones([]);
+    setReports((prev) => prev.filter((r) => !r.isSample && !r.id.startsWith('sample-')));
     try {
       window.sessionStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
     } catch {
@@ -389,6 +414,8 @@ export default function App() {
   }
 
   async function handleToggleDemoMode(nextEnabled: boolean): Promise<boolean> {
+    const epochAtStart = sessionEpochRef.current;
+    const toggleSeq = ++demoToggleSeqRef.current;
     const res = await fetch('/api/demo/mode', {
       method: 'POST',
       headers: {
@@ -397,6 +424,9 @@ export default function App() {
       },
       body: JSON.stringify({ enabled: nextEnabled }),
     });
+    if (epochAtStart !== sessionEpochRef.current || toggleSeq !== demoToggleSeqRef.current) {
+      return false;
+    }
     if (res.status === 401) {
       handleAuthExpired();
       return false;
@@ -405,10 +435,15 @@ export default function App() {
       return false;
     }
     const data = (await res.json()) as { enabled?: boolean };
+    if (epochAtStart !== sessionEpochRef.current || toggleSeq !== demoToggleSeqRef.current) {
+      return false;
+    }
     const resolved = Boolean(data.enabled);
+    reportsRequestIdRef.current += 1;
     setDemoEnabled(resolved);
     if (!resolved) {
       setDemoZones([]);
+      setReports((prev) => prev.filter((r) => !r.isSample && !r.id.startsWith('sample-')));
       setLatestReport((prev) =>
         prev && (prev.isSample || prev.id.startsWith('sample-')) ? null : prev
       );
@@ -419,44 +454,88 @@ export default function App() {
     return true;
   }
 
-  async function handleLoadSamples() {
-    const res = await fetch('/api/demo/load', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${authToken}`,
-      },
-      body: JSON.stringify({ language }),
-    });
-    if (res.status === 401) {
-      handleAuthExpired();
-      return;
-    }
-    if (res.ok) {
+  async function handleLoadSamples(): Promise<boolean> {
+    const epochAtStart = sessionEpochRef.current;
+    const toggleSeqAtStart = demoToggleSeqRef.current;
+    const requestId = ++reportsRequestIdRef.current;
+    try {
+      const res = await fetch('/api/demo/load', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ language }),
+      });
+      if (
+        epochAtStart !== sessionEpochRef.current ||
+        toggleSeqAtStart !== demoToggleSeqRef.current
+      ) {
+        return false;
+      }
+      if (res.status === 401) {
+        handleAuthExpired();
+        return false;
+      }
+      if (!res.ok) {
+        return false;
+      }
       const data = (await res.json()) as { reports?: MangroveReport[] };
+      if (
+        epochAtStart !== sessionEpochRef.current ||
+        toggleSeqAtStart !== demoToggleSeqRef.current ||
+        requestId !== reportsRequestIdRef.current
+      ) {
+        return false;
+      }
       if (Array.isArray(data.reports)) {
         setReports(data.reports);
       }
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  async function handleClearSamples() {
-    const res = await fetch('/api/demo/clear', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (res.status === 401) {
-      handleAuthExpired();
-      return;
-    }
-    if (res.ok) {
+  async function handleClearSamples(): Promise<boolean> {
+    const epochAtStart = sessionEpochRef.current;
+    const toggleSeqAtStart = demoToggleSeqRef.current;
+    const requestId = ++reportsRequestIdRef.current;
+    try {
+      const res = await fetch('/api/demo/clear', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (
+        epochAtStart !== sessionEpochRef.current ||
+        toggleSeqAtStart !== demoToggleSeqRef.current
+      ) {
+        return false;
+      }
+      if (res.status === 401) {
+        handleAuthExpired();
+        return false;
+      }
+      if (!res.ok) {
+        return false;
+      }
       const data = (await res.json()) as { reports?: MangroveReport[] };
+      if (
+        epochAtStart !== sessionEpochRef.current ||
+        toggleSeqAtStart !== demoToggleSeqRef.current ||
+        requestId !== reportsRequestIdRef.current
+      ) {
+        return false;
+      }
       if (Array.isArray(data.reports)) {
         setReports(data.reports);
         setLatestReport((prev) =>
           prev && (prev.isSample || prev.id.startsWith('sample-')) ? null : prev
         );
       }
+      return true;
+    } catch {
+      return false;
     }
   }
 

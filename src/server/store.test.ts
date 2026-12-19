@@ -723,6 +723,103 @@ test('end-to-end API routes enforce RBAC, privacy, integrity, revocation, rate l
       5
     );
 
+    // Sample single-report endpoints must return 403 for staff and admin when Demo Mode is OFF, and 401 for public
+    const sampleId = 'sample-mirfa-oil';
+    const sampleEndpoints: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [
+      { path: `/api/reports/${sampleId}/photo`, method: 'GET' },
+      { path: `/api/reports/${sampleId}/respond`, method: 'POST' },
+      { path: `/api/reports/${sampleId}/verification`, method: 'POST', body: { status: 'verified' } },
+      { path: `/api/reports/${sampleId}/clear`, method: 'POST', body: { note: 'blocked' } },
+      { path: `/api/reports/${sampleId}/reopen`, method: 'POST' },
+      { path: `/api/reports/${sampleId}`, method: 'PATCH', body: { note: 'mutated' } },
+      { path: `/api/reports/${sampleId}`, method: 'DELETE' },
+    ];
+    for (const ep of sampleEndpoints) {
+      const publicRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: ep.body ? { 'Content-Type': 'application/json' } : undefined,
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(publicRes.status, 401, `public ${ep.method} ${ep.path} should be 401`);
+
+      const staffRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: {
+          Authorization: `Bearer ${staffLogin.token}`,
+          ...(ep.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(staffRes.status, 403, `staff ${ep.method} ${ep.path} should be 403`);
+
+      const adminOffRes = await fetch(`${baseUrl}${ep.path}`, {
+        method: ep.method,
+        headers: {
+          Authorization: `Bearer ${adminLogin.token}`,
+          ...(ep.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: ep.body ? JSON.stringify(ep.body) : undefined,
+      });
+      assert.equal(adminOffRes.status, 403, `admin(OFF) ${ep.method} ${ep.path} should be 403`);
+    }
+
+    // Genuine report remains accessible in Demo OFF mode for staff and admin
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/photo`, {
+          headers: { Authorization: `Bearer ${staffLogin.token}` },
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/photo`, {
+          headers: { Authorization: `Bearer ${adminLogin.token}` },
+        })
+      ).status,
+      200
+    );
+
+    // Re-enable & verify sample report was NOT mutated while blocked
+    await fetch(`${baseUrl}/api/demo/mode`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminLogin.token}`,
+      },
+      body: JSON.stringify({ enabled: true }),
+    });
+    const checkAfterOn = (await (
+      await fetch(`${baseUrl}/api/reports`, {
+        headers: { Authorization: `Bearer ${adminLogin.token}` },
+      })
+    ).json()) as {
+      reports: Array<{ id: string; status?: string; note?: string; responders?: unknown[]; verificationStatus?: string }>;
+    };
+    const sampleAfterOn = checkAfterOn.reports.find((r) => r.id === sampleId);
+    assert.ok(sampleAfterOn, 'sample report should still exist after toggling ON');
+    assert.equal(sampleAfterOn.status, 'open');
+    assert.equal(sampleAfterOn.responders?.length ?? 0, 0);
+    assert.equal(sampleAfterOn.verificationStatus, 'unverified');
+    assert.notEqual(sampleAfterOn.note, 'mutated');
+
+    // Re-login after logout starts with Demo Mode OFF
+    const logoutRes = await fetch(`${baseUrl}/api/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminLogin.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+    const adminReloginRes = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'chief_admin', password: 'admin-password-123' }),
+    });
+    assert.equal(adminReloginRes.status, 200);
+    const adminRelogin = (await adminReloginRes.json()) as { token: string; demoEnabled: boolean };
+    assert.equal(adminRelogin.demoEnabled, false);
+    adminLogin.token = adminRelogin.token;
+
     // Re-enable & clear
     await fetch(`${baseUrl}/api/demo/mode`, {
       method: 'POST',

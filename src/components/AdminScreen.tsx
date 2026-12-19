@@ -32,8 +32,8 @@ interface AdminScreenProps {
   onToggleDemoMode: (enabled: boolean) => Promise<boolean>;
   onOpenPriority: () => void;
   onSelectZone: (zoneId: string) => void;
-  onLoadSamples: () => Promise<void>;
-  onClearSamples: () => Promise<void>;
+  onLoadSamples: () => Promise<boolean>;
+  onClearSamples: () => Promise<boolean>;
   onUpdateReportPrivacy: (
     reportId: string,
     patch: { note?: string; locationLabel?: string; clearCoordinates?: boolean }
@@ -83,6 +83,11 @@ export function AdminScreen({
   const sampleCount = reports.filter(
     (r) => r.isSample || r.id.startsWith('sample-')
   ).length;
+
+  useEffect(() => {
+    setDemoNotice('');
+    setDemoError('');
+  }, [demoEnabled]);
 
   const fetchStaff = useCallback(async () => {
     setIsLoadingStaff(true);
@@ -239,8 +244,12 @@ export function AdminScreen({
     setDemoNotice('');
     setDemoError('');
     try {
-      await onLoadSamples();
-      setDemoNotice(t.admin.samplesLoadedNotice);
+      const ok = await onLoadSamples();
+      if (ok) {
+        setDemoNotice(t.admin.samplesLoadedNotice);
+      } else {
+        setDemoError(t.admin.demoToggleError);
+      }
     } finally {
       setIsDemoBusy(false);
     }
@@ -251,8 +260,12 @@ export function AdminScreen({
     setDemoNotice('');
     setDemoError('');
     try {
-      await onClearSamples();
-      setDemoNotice(t.admin.samplesClearedNotice);
+      const ok = await onClearSamples();
+      if (ok) {
+        setDemoNotice(t.admin.samplesClearedNotice);
+      } else {
+        setDemoError(t.admin.demoToggleError);
+      }
     } finally {
       setIsDemoBusy(false);
     }
@@ -416,11 +429,13 @@ export function AdminScreen({
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-teal-900/75 tabular-nums">
                             <span>
                               {t.experimentalScoreLabel}:{' '}
-                              <strong className="text-teal-950">
+                              <strong dir="ltr" className="inline-block text-teal-950">
                                 {risk.totalScore}/100
                               </strong>
                             </span>
-                            <span>NDVI {risk.latestNdvi.toFixed(2)}</span>
+                            <span dir="ltr" className="inline-block">
+                              NDVI {risk.latestNdvi.toFixed(2)}
+                            </span>
                           </div>
                           <div className="flex items-center gap-1.5 text-[10px] font-semibold">
                             <span className="rounded border border-amber-300/70 bg-amber-50 px-1.5 py-0.5 text-amber-950">
@@ -610,7 +625,11 @@ export function AdminScreen({
                               : t.admin.statusDisabled}
                           </span>
                         </div>
-                        <p className="text-xs text-teal-900/65">@{member.username}</p>
+                        <p className="text-xs text-teal-900/65">
+                          <span dir="ltr" className="inline-block">
+                            @{member.username}
+                          </span>
+                        </p>
                       </div>
 
                       {member.role !== 'admin' && (

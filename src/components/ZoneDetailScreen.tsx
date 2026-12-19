@@ -213,12 +213,15 @@ export function ZoneDetailScreen({
             </h1>
             <p className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-teal-900/70 tabular-nums">
               <MapPin className="h-3.5 w-3.5 text-teal-700 shrink-0" aria-hidden="true" />
-              <span>
+              <span dir="ltr" className="inline-block tabular-nums">
                 {zone.lat.toFixed(4)}, {zone.lng.toFixed(4)}
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                {t.zoneDetail.latestMetricsLabel}: {risk.latestDate}
+                {t.zoneDetail.latestMetricsLabel}:{' '}
+                <span dir="ltr" className="inline-block tabular-nums">
+                  {risk.latestDate}
+                </span>
               </span>
             </p>
           </div>
@@ -228,10 +231,12 @@ export function ZoneDetailScreen({
               <span className="block text-xs font-semibold text-teal-900/75 sm:max-w-[200px] leading-snug">
                 {t.zoneDetail.riskScoreLabel}
               </span>
-              <span className="text-3xl font-bold text-teal-950">
-                {risk.totalScore}
+              <span dir="ltr" className="inline-block tabular-nums">
+                <span className="text-3xl font-bold text-teal-950">
+                  {risk.totalScore}
+                </span>
+                <span className="text-sm text-teal-900/60">/100</span>
               </span>
-              <span className="text-sm text-teal-900/60">/100</span>
             </div>
             <SeverityBadge
               severity={risk.riskTier}
@@ -278,15 +283,21 @@ export function ZoneDetailScreen({
             <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-xs font-medium text-teal-950/80 tabular-nums">
               <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                 <span className="h-2.5 w-2.5 rounded-xs bg-[#0f766e]" aria-hidden="true" />
-                NDVI {risk.latestNdvi.toFixed(2)}
+                <span dir="ltr" className="inline-block tabular-nums">
+                  NDVI {risk.latestNdvi.toFixed(2)}
+                </span>
               </span>
               <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                 <span className="h-2.5 w-2.5 rounded-xs bg-[#15803d]" aria-hidden="true" />
-                Red-Edge {risk.latestRedEdge.toFixed(2)}
+                <span dir="ltr" className="inline-block tabular-nums">
+                  Red-Edge {risk.latestRedEdge.toFixed(2)}
+                </span>
               </span>
               <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                 <span className="h-2.5 w-2.5 rounded-xs bg-[#0369a1]" aria-hidden="true" />
-                NDMI {risk.latestNdmi.toFixed(2)}
+                <span dir="ltr" className="inline-block tabular-nums">
+                  NDMI {risk.latestNdmi.toFixed(2)}
+                </span>
               </span>
             </div>
           </div>
@@ -385,7 +396,7 @@ export function ZoneDetailScreen({
                   <span className="text-teal-950/85 font-medium">
                     {factor.label}
                   </span>
-                  <span className="font-semibold text-teal-950 tabular-nums shrink-0">
+                  <span dir="ltr" className="inline-block font-semibold text-teal-950 tabular-nums shrink-0">
                     {factor.score}/100
                   </span>
                 </div>

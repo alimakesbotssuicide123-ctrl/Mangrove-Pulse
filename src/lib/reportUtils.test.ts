@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildGoogleMapsUrl,
+  formatReportTimestamp,
   resolveReportStatus,
   resolveVerificationStatus,
   validateReportInput,
@@ -74,4 +75,11 @@ test('buildSampleReports generates 5 tagged open sample reports across 5 zones',
     assert.equal(sample.status, 'open');
     assert.deepEqual(sample.responders, []);
   }
+});
+
+test('formatReportTimestamp uses Western Latin numerals (0-9) in Arabic locale', () => {
+  const formatted = formatReportTimestamp('2026-12-19T09:23:00.000Z', 'ar');
+  assert.match(formatted, /2026/);
+  assert.match(formatted, /[0-9]/);
+  assert.doesNotMatch(formatted, /[\u0660-\u0669\u06F0-\u06F9]/);
 });
