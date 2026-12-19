@@ -13,6 +13,9 @@ Configure these variables in your runtime environment (never commit real secrets
 | `PORT` | Optional | HTTP port (default `3000`). |
 | `STORAGE_BACKEND` | Optional | Defaults to `json` (`JsonFileStore`). Any external backend requires plugging a database adapter into `src/server/storage.ts`. |
 | `DATA_DIR` | Optional | Overrides the directory used by `JsonFileStore` (default `./data`). |
+| `TRUST_PROXY` | Optional | Reverse-proxy trust for `req.ip` and IP rate limiters. Defaults to `false` (ignores `X-Forwarded-For`). Accepts `false`, `true`, a non-negative integer hop count (e.g. `1`), or comma-separated IPs, CIDR subnets, or `loopback`/`linklocal`/`uniquelocal`. Invalid values fail startup immediately. |
+
+> **Reverse-proxy guidance:** Leave `TRUST_PROXY=false` for direct local runs so callers cannot spoof `X-Forwarded-For` to bypass rate limits. Behind a single reverse proxy/load balancer, set `TRUST_PROXY=1`. Behind known internal proxies, prefer explicit IP/CIDR allowlists (e.g., `TRUST_PROXY=10.0.0.0/8,172.16.0.0/12` or `TRUST_PROXY=loopback`). Avoid `TRUST_PROXY=true` unless direct untrusted traffic to the Node process is blocked at the network layer.
 
 ## 2. Tracked Zone Data (`src/data/zones.json`)
 
@@ -57,13 +60,17 @@ Because this runtime has no external database credentials or drivers installed, 
 
 ## 5. Runtime / Build Commands
 
-- Development: `npm run dev` (`tsx server.ts`)
-- Type check: `npm run lint` (`tsc --noEmit`)
-- Client build: `npm run build` (`vite build`)
-- Production server: `npm start` (`node server.ts` — requires Node 22+ TypeScript type-stripping support or switching `start` to `tsx server.ts` / compiled JS if targeting older Node runtimes).
-- Tests: `npx --yes tsx --test src/lib/aiSchema.test.ts src/lib/reportUtils.test.ts src/lib/zoneRisk.test.ts src/server/auth.test.ts src/server/store.test.ts`
+- **Development**: `npm run dev` (`tsx server.ts`)
+- **Tests**: `npm test` (runs all unit and integration tests via `tsx --test`)
+- **Type check**: `npm run lint` (`tsc --noEmit`)
+- **Client build**: `npm run build` (`vite build`)
+- **Production server**: `npm start` (`node server.ts` — requires Node 22+ TypeScript type-stripping support or switching `start` to `tsx server.ts` / compiled JS if targeting older Node runtimes).
+- **CI**: `.github/workflows/ci.yml` runs reproducible install (`bun install --frozen-lockfile`), `npm test`, `npm run lint`, and `npm run build` on `push` and `pull_request` using Node 22.
 
-## 6. Known Trade-Offs
+## 6. Image Decoding, Privacy Screening & Known Trade-Offs
 
+- **Server-side image normalization (`sharp`)**: Both `/api/analyze-report` and `/api/reports` decode submitted JPEG/PNG/WebP images with `sharp` (`limitInputPixels: 25_000_000`, max `8192×8192`, `failOn: 'error'`), reject malformed/truncated/animated/mismatched files, apply EXIF orientation (`.rotate()`), strip EXIF/GPS/XMP/IPTC/ICC metadata, re-encode deterministically within the `1.5 MB` decoded limit, and bind the SHA-256 `photoHash` in `assessmentToken` to the normalized bytes.
+- **Unicode & Arabic privacy screening**: Public location labels and AI assessments normalize Arabic-Indic (`٠–٩`), Eastern Arabic-Indic (`۰–۹`), fullwidth digits, Arabic punctuation, primes, dashes, and invisible bidi/zero-width marks before screening for coordinates, phones, URLs, emails, addresses, and UAE-style vehicle plates (English & Arabic). Safe Arabic environmental descriptions remain allowed.
 - **Bearer token in `sessionStorage`**: The web client stores the signed Bearer token in `window.sessionStorage` (tab-scoped and cleared on logout). This avoids third-party cookie issues in embedded frames and lets Demo Mode survive page refreshes, but an XSS vulnerability could read the token. Production deployments behind a dedicated origin should consider migrating to `HttpOnly; Secure; SameSite=Lax` cookies with CSRF protection.
 - **In-memory IP rate limiting**: Rate limiters (`createIpRateLimiter`) are per-process and bounded in memory. Multi-instance production deployments should enforce rate limiting at the API gateway/load balancer or in Redis.
+

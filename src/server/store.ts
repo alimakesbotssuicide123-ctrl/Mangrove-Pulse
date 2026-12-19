@@ -31,7 +31,10 @@ import {
   normalizeNoteText,
   verifyAssessmentToken,
 } from './auth.ts';
-import { validateImageDataUrl } from './imageValidation.ts';
+import {
+  decodeAndNormalizeImageDataUrl,
+  validateImageDataUrl,
+} from './imageValidation.ts';
 
 export const MAX_REPORT_PAYLOAD_BYTES = MAX_REPORT_REQUEST_BODY_BYTES;
 export const EXPECTED_DEMO_ZONE_COUNT = 6;
@@ -50,17 +53,63 @@ const ALLOWED_VERIFICATIONS = new Set<VerificationStatus>([
   'false_alarm',
 ]);
 
+// Normalize Arabic-Indic (٠-٩), Eastern Arabic-Indic (۰-۹), fullwidth digits,
+// Arabic punctuation, directional quotes/dashes, and invisible bidi/zero-width marks
+// so privacy filters cannot be bypassed with non-ASCII numeric or formatting characters.
+export function normalizeForPrivacyCheck(input: string): string {
+  if (!input) return '';
+  return input
+    .normalize('NFKC')
+    // Strip zero-width & bidi control characters
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    // Arabic-Indic digits ٠-٩ -> 0-9
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    // Eastern Arabic-Indic (Persian/Urdu) digits ۰-۹ -> 0-9
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    // Arabic punctuation & numeric separators
+    .replace(/\u060C/g, ',') // Arabic comma ،
+    .replace(/\u061B/g, ';') // Arabic semicolon ؛
+    .replace(/\u066B/g, '.') // Arabic decimal separator ٫
+    .replace(/\u066C/g, ',') // Arabic thousands separator ٬
+    // Prime / typographic quote variants for DMS coordinates
+    .replace(/[\u2032\u02B9\u2018\u2019]/g, "'")
+    .replace(/[\u2033\u02BA\u201C\u201D]/g, '"')
+    // Dash variants
+    .replace(/[\u2010-\u2015\u2212]/g, '-');
+}
+
 const EMBEDDED_COORDS_RE =
   /-?\d{1,3}(?:\.\d+)?\s*[,;\s]\s*-?\d{1,3}(?:\.\d+)?/;
-const DMS_COORDS_RE = /\d{1,3}\s*°\s*\d{1,2}\s*['′]|\b[NS]\s*\d{1,3}\s*°|\b[EW]\s*\d{1,3}\s*°/i;
+const DMS_COORDS_RE =
+  /\d{1,3}\s*°\s*\d{1,2}\s*['"]|\b[NSEW]\s*\d{1,3}\s*°|\d{1,3}\s*°[^\n]{0,20}(?:\b[NSEW]\b|شمال|جنوب|شرق|غرب)/i;
 const PLUS_CODE_RE = /\b[2-9CFGHJMPQRVWX]{4,8}\+[2-9CFGHJMPQRVWX]{2,3}\b/i;
 const URL_RE = /(?:https?:\/\/|www\.|maps\.app\.goo\.gl|goo\.gl\/maps)/i;
 const EMAIL_RE = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/i;
 const PHONE_DIGIT_RUN_RE = /(?:\+?\d[\d\s\-().]{6,}\d)/;
+
+// UAE vehicle plate / registration patterns (English & Arabic), designed to avoid matching years like "Abu Dhabi 2026".
+const UAE_PLATE_KEYWORD_RE =
+  /(?:^|[^\p{L}\p{N}])(?:plate(?:\s*(?:no|num|number))?|reg(?:istration)?(?:\s*(?:no|num|number))?|رقم\s*اللوحة|رقم\s*لوحة|لوحة(?:\s*المركبة|\s*السيارة)?)\s*[:#\-]?\s*(?:[A-Z]{1,3}|[0-9]{1,2}|[أ-ي])?\s*[-/]?\s*\d{1,6}(?=$|[^\p{L}\p{N}])/iu;
+const UAE_PLATE_CODE_RE =
+  /(?:^|[^\p{L}\p{N}])(?:AD|AUH|DXB|SHJ|AJM|RAK|UAQ|FUJ|UAE)\s*(?:[A-Z]{1,2}|\d{1,2})?\s*[-/\s]\s*\d{2,6}(?=$|[^\p{L}\p{N}])/iu;
+const UAE_PLATE_EMIRATE_CATEGORY_RE =
+  /(?:^|[^\p{L}\p{N}])(?:Abu\s+Dhabi|Dubai|Sharjah|Ajman|Fujairah|Umm\s+Al\s+Quwain|Ras\s+Al\s+Khaimah|أبوظبي|ابوظبي|دبي|الشارقة|الشارقه|عجمان|الفجيرة|رأس\s*الخيمة|أم\s*القيوين)\s+(?:[A-Z]{1,2}|[أ-ي]|\d{1,2})\s*[-/\s]\s*\d{2,6}(?=$|[^\p{L}\p{N}])/iu;
+const UAE_PLATE_LETTER_DIGITS_RE =
+  /(?:^|[^\p{L}\p{N}])(?:[A-Z]{1,2}\s*[-/]\s*\d{4,5}|[A-Z]\s+\d{4,5})(?=$|[^\p{L}\p{N}])/u;
+
+function containsVehiclePlate(normalizedText: string): boolean {
+  return (
+    UAE_PLATE_KEYWORD_RE.test(normalizedText) ||
+    UAE_PLATE_CODE_RE.test(normalizedText) ||
+    UAE_PLATE_EMIRATE_CATEGORY_RE.test(normalizedText) ||
+    UAE_PLATE_LETTER_DIGITS_RE.test(normalizedText)
+  );
+}
+
 const LOCATION_ADDRESS_RE =
-  /\b(?:st|street|road|rd|ave|avenue|blvd|boulevard|lane|ln|way|drive|dr|villa|house|apt|apartment|flat|building|bldg|floor|block|plot|sector|p\.?\s*o\.?\s*box|unit|gate|suite|corridor|alley|highway|hwy)\b|(?:شارع|طريق|فيلا|منزل|شقة|مبنى|بناية|طابق|قطعة|مربع|حوض|ص\.?\s*ب|بوابة|جادة)/i;
+  /\b(?:st|street|road|rd|ave|avenue|blvd|boulevard|lane|ln|way|drive|dr|villa|house|apt|apartment|flat|building|bldg|floor|block|plot|sector|p\.?\s*o\.?\s*box|unit|gate|suite|corridor|alley|highway|hwy)\b|(?:شارع|طريق|فيلا|فلة|منزل|بيت|شقة|شقه|مبنى|مبني|بناية|بنايه|طابق|قطعة|قطعه|مربع|حوض|ص\.?\s*ب|بوابة|بوابه|جادة|جاده|سكة|سكه|حي\s+\d+|منطقة\s+\d+)/i;
 const SUMMARY_ADDRESS_RE =
-  /\b(?:street|road|avenue|boulevard|villa|apartment|flat|building|p\.?\s*o\.?\s*box)\b|\b\d{1,5}\s+[a-z][a-z\s]{1,25}\s+(?:st|rd|ave|blvd|ln|dr|way)\b|(?:شارع|فيلا|شقة|مبنى|بناية|ص\.?\s*ب)/i;
+  /\b(?:street|road|avenue|boulevard|villa|apartment|flat|building|p\.?\s*o\.?\s*box)\b|\b\d{1,5}\s+[a-z][a-z\s]{1,25}\s+(?:st|rd|ave|blvd|ln|dr|way)\b|(?:شارع|فيلا|فلة|شقة|شقه|مبنى|مبني|بناية|بنايه|ص\.?\s*ب)/i;
 const CONTAINS_DIGITS_RE = /\d/;
 
 const SAFE_COMMON_TOKENS = new Set<string>([
@@ -127,14 +176,47 @@ const SAFE_COMMON_TOKENS = new Set<string>([
   'dhafra',
   'القرم',
   'أشجار',
+  'الأشجار',
   'شاطئ',
+  'الشاطئ',
   'نفايات',
+  'النفايات',
   'بلاستيك',
+  'بلاستيكية',
+  'أكياس',
+  'الأكياس',
   'مياه',
+  'المياه',
   'منطقة',
+  'المنطقة',
   'ساحل',
+  'الساحل',
+  'ساحلية',
+  'الساحلية',
+  'الجذور',
+  'الهوائية',
+  'الأوراق',
+  'تنظيف',
+  'إزالة',
+  'مراقبة',
+  'سليمة',
+  'طبيعي',
+  'تلوث',
+  'نفطي',
   'المرفأ',
   'الظفرة',
+  'الخور',
+  'الجزيرة',
+  'أثناء',
+  'خلال',
+  'وجود',
+  'يوجد',
+  'توجد',
+  'تظهر',
+  'يظهر',
+  'بالقرب',
+  'أيضا',
+  'أيضاً',
 ]);
 
 export function sanitizePublicLocationLabel(
@@ -142,18 +224,19 @@ export function sanitizePublicLocationLabel(
   matchedZone?: { name: string }
 ): { label: string; redacted: boolean } {
   const trimmed = rawLabel.trim();
+  const normalized = normalizeForPrivacyCheck(trimmed);
 
   // Always prefer the canonical monitored zone name publicly when linked to a zone.
   if (matchedZone?.name) {
     const labelMatchesZone =
-      trimmed.toLowerCase() === matchedZone.name.toLowerCase();
+      normalized.toLowerCase() === matchedZone.name.toLowerCase();
     return {
       label: matchedZone.name,
       redacted: !labelMatchesZone,
     };
   }
 
-  if (!trimmed) {
+  if (!normalized) {
     return {
       label: 'Al Dhafra (approximate area withheld)',
       redacted: true,
@@ -161,13 +244,15 @@ export function sanitizePublicLocationLabel(
   }
 
   const isSensitive =
-    EMBEDDED_COORDS_RE.test(trimmed) ||
-    DMS_COORDS_RE.test(trimmed) ||
-    PLUS_CODE_RE.test(trimmed) ||
-    URL_RE.test(trimmed) ||
-    EMAIL_RE.test(trimmed) ||
-    LOCATION_ADDRESS_RE.test(trimmed) ||
-    CONTAINS_DIGITS_RE.test(trimmed);
+    EMBEDDED_COORDS_RE.test(normalized) ||
+    DMS_COORDS_RE.test(normalized) ||
+    PLUS_CODE_RE.test(normalized) ||
+    URL_RE.test(normalized) ||
+    EMAIL_RE.test(normalized) ||
+    PHONE_DIGIT_RUN_RE.test(normalized) ||
+    containsVehiclePlate(normalized) ||
+    LOCATION_ADDRESS_RE.test(normalized) ||
+    CONTAINS_DIGITS_RE.test(normalized);
 
   if (isSensitive) {
     return {
@@ -186,7 +271,8 @@ export function assessmentContainsSensitiveLeak(
   assessment: AiAssessment,
   note: string
 ): boolean {
-  const combined = `${assessment.issue}\n${assessment.summary}\n${assessment.suggestedAction}`;
+  const combinedRaw = `${assessment.issue}\n${assessment.summary}\n${assessment.suggestedAction}`;
+  const combined = normalizeForPrivacyCheck(combinedRaw);
   const combinedLower = combined.toLowerCase();
 
   // Block any general PII regardless of note contents.
@@ -197,23 +283,24 @@ export function assessmentContainsSensitiveLeak(
     DMS_COORDS_RE.test(combined) ||
     PLUS_CODE_RE.test(combined) ||
     EMBEDDED_COORDS_RE.test(combined) ||
-    SUMMARY_ADDRESS_RE.test(combined)
+    SUMMARY_ADDRESS_RE.test(combined) ||
+    containsVehiclePlate(combined)
   ) {
     return true;
   }
 
-  const trimmedNote = normalizeNoteText(note);
-  if (!trimmedNote) {
+  const normalizedNote = normalizeForPrivacyCheck(normalizeNoteText(note));
+  if (!normalizedNote) {
     return false;
   }
 
-  const noteLower = trimmedNote.toLowerCase();
+  const noteLower = normalizedNote.toLowerCase();
   if (noteLower.length >= 4 && combinedLower.includes(noteLower)) {
     return true;
   }
 
-  // Catch partial repeats of distinctive tokens or identifiers from the private note.
-  const noteDigits = trimmedNote.replace(/\D/g, '');
+  // Catch partial repeats of distinctive numeric identifiers across ASCII/Arabic digits.
+  const noteDigits = normalizedNote.replace(/\D/g, '');
   const combinedDigits = combined.replace(/\D/g, '');
   if (noteDigits.length >= 5 && combinedDigits.includes(noteDigits)) {
     return true;
@@ -671,20 +758,26 @@ export type ReportPayloadValidationResult =
   | { ok: true; report: MangroveReport }
   | { ok: false; statusCode: 400 | 413; error: string };
 
-export function validateAndBuildNewReport(
-  rawBody: unknown,
-  nowIsoOrOptions: string | ValidateReportOptions = new Date().toISOString(),
-  maxPayloadBytesArg: number = MAX_REPORT_PAYLOAD_BYTES
-): ReportPayloadValidationResult {
+function parseReportOptions(
+  nowIsoOrOptions: string | ValidateReportOptions,
+  maxPayloadBytesArg: number
+): { opts: ValidateReportOptions; maxPayloadBytes: number } {
   const opts: ValidateReportOptions =
     typeof nowIsoOrOptions === 'string'
       ? { nowIso: nowIsoOrOptions, maxPayloadBytes: maxPayloadBytesArg }
       : nowIsoOrOptions;
+  return {
+    opts,
+    maxPayloadBytes: opts.maxPayloadBytes ?? MAX_REPORT_PAYLOAD_BYTES,
+  };
+}
 
-  const nowIso = opts.nowIso ?? new Date().toISOString();
-  const maxPayloadBytes = opts.maxPayloadBytes ?? MAX_REPORT_PAYLOAD_BYTES;
-  const nowMs = opts.nowMs ?? Date.now();
-
+function precheckReportBody(
+  rawBody: unknown,
+  maxPayloadBytes: number
+):
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; statusCode: 400 | 413; error: string } {
   if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
     return { ok: false, statusCode: 400, error: 'Invalid report payload.' };
   }
@@ -696,17 +789,39 @@ export function validateAndBuildNewReport(
     return { ok: false, statusCode: 400, error: 'Invalid report payload.' };
   }
   if (serializedBytes > maxPayloadBytes) {
-    return { ok: false, statusCode: 413, error: 'Report request payload exceeds maximum size limit.' };
+    return {
+      ok: false,
+      statusCode: 413,
+      error: 'Report request payload exceeds maximum size limit.',
+    };
   }
 
   const body = rawBody as Record<string, unknown>;
-  const issueType = body.issueType;
-  if (typeof issueType !== 'string' || !ALLOWED_ISSUE_TYPES.has(issueType as IssueType)) {
+  if (
+    typeof body.issueType !== 'string' ||
+    !ALLOWED_ISSUE_TYPES.has(body.issueType as IssueType)
+  ) {
     return { ok: false, statusCode: 400, error: 'Invalid issue type.' };
+  }
+  return { ok: true, body };
+}
+
+export function validateAndBuildNewReport(
+  rawBody: unknown,
+  nowIsoOrOptions: string | ValidateReportOptions = new Date().toISOString(),
+  maxPayloadBytesArg: number = MAX_REPORT_PAYLOAD_BYTES
+): ReportPayloadValidationResult {
+  const { opts, maxPayloadBytes } = parseReportOptions(
+    nowIsoOrOptions,
+    maxPayloadBytesArg
+  );
+  const precheck = precheckReportBody(rawBody, maxPayloadBytes);
+  if (!precheck.ok) {
+    return precheck;
   }
 
   const validatedImage = validateImageDataUrl(
-    body.photoDataUrl,
+    precheck.body.photoDataUrl,
     MAX_RAW_IMAGE_BYTES,
     MAX_IMAGE_DATA_URL_BYTES
   );
@@ -716,6 +831,51 @@ export function validateAndBuildNewReport(
       statusCode: validatedImage.statusCode,
       error: validatedImage.error,
     };
+  }
+
+  return buildValidatedReportFromImage(precheck.body, validatedImage, opts);
+}
+
+export async function validateAndBuildNewReportAsync(
+  rawBody: unknown,
+  nowIsoOrOptions: string | ValidateReportOptions = new Date().toISOString(),
+  maxPayloadBytesArg: number = MAX_REPORT_PAYLOAD_BYTES
+): Promise<ReportPayloadValidationResult> {
+  const { opts, maxPayloadBytes } = parseReportOptions(
+    nowIsoOrOptions,
+    maxPayloadBytesArg
+  );
+  const precheck = precheckReportBody(rawBody, maxPayloadBytes);
+  if (!precheck.ok) {
+    return precheck;
+  }
+
+  const normalizedImage = await decodeAndNormalizeImageDataUrl(
+    precheck.body.photoDataUrl,
+    MAX_RAW_IMAGE_BYTES,
+    MAX_IMAGE_DATA_URL_BYTES
+  );
+  if (!normalizedImage.ok) {
+    return {
+      ok: false,
+      statusCode: normalizedImage.statusCode,
+      error: normalizedImage.error,
+    };
+  }
+
+  return buildValidatedReportFromImage(precheck.body, normalizedImage, opts);
+}
+
+function buildValidatedReportFromImage(
+  body: Record<string, unknown>,
+  validatedImage: { dataUrl: string; sha256: string },
+  opts: ValidateReportOptions
+): ReportPayloadValidationResult {
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const nowMs = opts.nowMs ?? Date.now();
+  const issueType = body.issueType;
+  if (typeof issueType !== 'string' || !ALLOWED_ISSUE_TYPES.has(issueType as IssueType)) {
+    return { ok: false, statusCode: 400, error: 'Invalid issue type.' };
   }
 
   if (body.note !== undefined && typeof body.note !== 'string') {

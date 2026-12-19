@@ -24,3 +24,8 @@ export const EXPRESS_JSON_LIMIT_BYTES = MAX_REPORT_REQUEST_BODY_BYTES;
 
 export const MAX_NOTE_LENGTH = 600;
 export const MAX_LOCATION_LABEL_LENGTH = 200;
+
+// Server-side decode guardrails (decompression bomb defense).
+export const MAX_IMAGE_WIDTH = 8192;
+export const MAX_IMAGE_HEIGHT = 8192;
+export const MAX_IMAGE_PIXELS = 25_000_000;

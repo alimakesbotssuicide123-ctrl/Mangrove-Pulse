@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
+import sharp from 'sharp';
 import { createApp } from '../../server.ts';
 import {
   EXPRESS_JSON_LIMIT_BYTES,
@@ -15,10 +16,12 @@ import { hashNoteText, signAssessmentToken, signAuthToken, TOKEN_TTL_MS } from '
 import { validateBase64Image, validateImageDataUrl } from './imageValidation.ts';
 import { JsonFileStore } from './storage.ts';
 import {
+  assessmentContainsSensitiveLeak,
   clearReportRecord,
   ensureAdminFromEnv,
   loadReportsFile,
   loadZonesFile,
+  normalizeForPrivacyCheck,
   reopenReportRecord,
   sanitizePublicLocationLabel,
   sanitizeUser,
@@ -29,26 +32,53 @@ import {
   ZoneDataError,
 } from './store.ts';
 
-// Minimal valid >=12-byte image fixtures with real magic bytes
-const VALID_JPEG_BYTES = Buffer.from([
-  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
-  0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
-]);
+// Real decodable minimal image fixtures generated via sharp
+const VALID_JPEG_BYTES = await sharp({
+  create: { width: 16, height: 16, channels: 3, background: { r: 15, g: 118, b: 110 } },
+})
+  .jpeg({ quality: 85 })
+  .toBuffer();
 const VALID_JPEG_BASE64 = VALID_JPEG_BYTES.toString('base64');
 const VALID_JPEG_DATA_URL = `data:image/jpeg;base64,${VALID_JPEG_BASE64}`;
 const VALID_JPEG_SHA256 = crypto.createHash('sha256').update(VALID_JPEG_BYTES).digest('hex');
 
-const VALID_PNG_BYTES = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-]);
+const VALID_PNG_BYTES = await sharp({
+  create: { width: 16, height: 16, channels: 4, background: { r: 15, g: 118, b: 110, alpha: 1 } },
+})
+  .png()
+  .toBuffer();
 const VALID_PNG_BASE64 = VALID_PNG_BYTES.toString('base64');
 const VALID_PNG_DATA_URL = `data:image/png;base64,${VALID_PNG_BASE64}`;
 
-const VALID_WEBP_BYTES = Buffer.from([
-  0x52, 0x49, 0x46, 0x46, 0x12, 0x00, 0x00, 0x00,
-  0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
-]);
+const VALID_WEBP_BYTES = await sharp({
+  create: { width: 16, height: 16, channels: 3, background: { r: 15, g: 118, b: 110 } },
+})
+  .webp({ quality: 85 })
+  .toBuffer();
+
+async function createNearMaxValidJpeg(): Promise<Buffer> {
+  // Deterministic high-entropy pixels compress to a large, genuinely decodable JPEG.
+  const width = 1280;
+  const height = 960;
+  const raw = Buffer.allocUnsafe(width * height * 3);
+  let seed = 0x12345678;
+  for (let i = 0; i < raw.length; i += 1) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    raw[i] = (seed >>> 24) & 0xff;
+  }
+  // Pick the largest decodable JPEG strictly under MAX_RAW_IMAGE_BYTES (lands ~1.4-1.5 MiB).
+  for (let quality = 96; quality >= 70; quality -= 2) {
+    const candidate = await sharp(raw, { raw: { width, height, channels: 3 } })
+      .jpeg({ quality })
+      .toBuffer();
+    if (candidate.length <= MAX_RAW_IMAGE_BYTES) {
+      return candidate;
+    }
+  }
+  return sharp(raw, { raw: { width, height, channels: 3 } })
+    .jpeg({ quality: 65 })
+    .toBuffer();
+}
 
 test('image validation accepts real JPEG/PNG/WebP magic bytes and rejects SVG, spoofing, and >1.5MB payloads', () => {
   assert.equal(validateBase64Image(VALID_JPEG_BASE64, 'image/jpeg').ok, true);
@@ -1220,15 +1250,12 @@ test('near-max raw image (~1.5 MB decoded / ~2.0 MB base64) passes BOTH /api/ana
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   try {
-    // Construct a valid JPEG buffer close to MAX_RAW_IMAGE_BYTES (1,572,864 bytes -> ~2,097,152 base64 chars!)
-    const nearMaxBuf = Buffer.alloc(MAX_RAW_IMAGE_BYTES - 128, 0x41);
-    VALID_JPEG_BYTES.copy(nearMaxBuf, 0);
-    nearMaxBuf[nearMaxBuf.length - 2] = 0xff;
-    nearMaxBuf[nearMaxBuf.length - 1] = 0xd9;
+    // Construct a genuinely decodable high-entropy JPEG close to MAX_RAW_IMAGE_BYTES
+    const nearMaxBuf = await createNearMaxValidJpeg();
     const nearMaxBase64 = nearMaxBuf.toString('base64');
     const nearMaxDataUrl = `data:image/jpeg;base64,${nearMaxBase64}`;
-    assert.ok(nearMaxBuf.length > 1_500_000);
-    assert.ok(nearMaxDataUrl.length > 2_000_000);
+    assert.ok(nearMaxBuf.length > 1_200_000, `Expected large JPEG, got ${nearMaxBuf.length} bytes`);
+    assert.ok(nearMaxBuf.length <= MAX_RAW_IMAGE_BYTES);
     assert.ok(nearMaxDataUrl.length <= MAX_IMAGE_DATA_URL_BYTES);
 
     const analyzeRes = await fetch(`${baseUrl}/api/analyze-report`, {
@@ -1450,4 +1477,122 @@ test('POST /api/analyze-report never sends private visitor note to AI and reject
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Phase 1: Unicode/Arabic privacy normalization detects Arabic-Indic/Eastern Arabic-Indic coords, phones, addresses, and UAE plates while preserving safe Arabic descriptions', () => {
+  // Normalization check
+  assert.equal(normalizeForPrivacyCheck('٢٤٫١٠٤، ٥٣٫٤٨٦'), '24.104, 53.486');
+  assert.equal(normalizeForPrivacyCheck('۲۴٫۱۰۴؛ ۵۳٫۴۸۶'), '24.104; 53.486');
+  assert.equal(normalizeForPrivacyCheck('\u200F٠٥٠\u200E-١٢٣-٤٥٦٧'), '050-123-4567');
+
+  // Public location labels with Arabic-Indic / Eastern Arabic-Indic coords, phones, addresses, and plates
+  const sensitiveLocations = [
+    '٢٤٫١٠٤، ٥٣٫٤٨٦',
+    'قرب ۲۴.۱۰۴، ۵۳.۴۸۶',
+    '٢٤°٠٦′١٤″ شمال ٥٣°٢٩′١٠″ شرق',
+    '٠٥٠ ١٢٣ ٤٥٦٧',
+    '۰۵۵-۹۸۷-۶۵۴۳',
+    'فلة ١٢، شارع الكورنيش، بناية ٤',
+    'شقة ٣ في طريق الميناء',
+    'أبوظبي ١٠ ٥٤٣٢١',
+    'AD 10 54321',
+    'DXB A 12345',
+    'رقم اللوحة دبي أ ١٢٣٤٥',
+    'Plate: M 98765',
+    'خور المرفأ ١٢',
+  ];
+  for (const loc of sensitiveLocations) {
+    assert.deepEqual(
+      sanitizePublicLocationLabel(loc),
+      { label: 'Al Dhafra (approximate area withheld)', redacted: true },
+      `Expected location to be redacted: ${loc}`
+    );
+  }
+
+  // Safe general coastal location labels remain preserved
+  assert.deepEqual(
+    sanitizePublicLocationLabel('ساحل الظفرة الغربي'),
+    { label: 'ساحل الظفرة الغربي', redacted: false }
+  );
+
+  // AI assessment leak screening: sensitive English, Arabic-Indic, Eastern Arabic-Indic, and UAE plates
+  const leakySummaries: Array<{ summary: string; note: string }> = [
+    { summary: 'الموقع عند ٢٤٫١٠٤، ٥٣٫٤٨٦ قرب الجذور.', note: '' },
+    { summary: 'احداثيات ۲۴.۱۰۴، ۵۳.۴۸۶ واضحة في الصورة.', note: '' },
+    { summary: 'يرجى الاتصال على ٠٥٠-١٢٣-٤٥٦٧ للإزالة.', note: '' },
+    { summary: 'تواصل عبر ۰۵۵۹۸۷۶۵۴۳ مع صاحب الموقع.', note: '' },
+    { summary: 'توجد سيارة تحمل لوحة أبوظبي ١٠ ٥٤٣٢١ قرب القرم.', note: '' },
+    { summary: 'Vehicle plate DXB A 44321 drove onto tidal flats.', note: '' },
+    { summary: 'Traces left by AUH 12345 near shoreline.', note: '' },
+    { summary: 'Car registration A 55412 visible in background.', note: '' },
+    { summary: 'قرب فيلا ١٤ في شارع الميناء.', note: '' },
+    // Cross-script note leak: visitor wrote Arabic-Indic digits, AI emitted ASCII digits
+    { summary: 'Debris tagged with ref 884210 near roots.', note: 'مرجع ٨٨٤٢١٠' },
+    // Bidi control obfuscation around phone number
+    { summary: 'Contact \u200F٠٥٠\u200E ١٢٣ ٤٥٦٧ for access.', note: '' },
+  ];
+  for (const item of leakySummaries) {
+    assert.equal(
+      assessmentContainsSensitiveLeak(
+        {
+          issue: 'نفايات',
+          severity: 'medium',
+          summary: item.summary,
+          suggestedAction: 'توثيق الموقع.',
+        },
+        item.note
+      ),
+      true,
+      `Expected summary to be blocked: ${item.summary}`
+    );
+  }
+
+  // Safe Arabic & English environmental descriptions remain publishable (no false positives)
+  const safeAssessments = [
+    {
+      issue: 'نفايات ساحلية',
+      severity: 'medium' as const,
+      summary: 'تظهر ٣ أكياس بلاستيكية قرب الجذور الهوائية لأشجار القرم في منطقة ساحلية.',
+      suggestedAction: 'إزالة النفايات يدوياً بأمان أثناء الجزر دون الإضرار بالأشجار.',
+    },
+    {
+      issue: 'نمو جديد سليم',
+      severity: 'low' as const,
+      summary: 'نمو طبيعي وسليم لأوراق القرم الجديدة في خور المرفأ خلال عام ٢٠٢٦.',
+      suggestedAction: 'الاستمرار في المراقبة الدورية دون إزعاج المنطقة.',
+    },
+    {
+      issue: 'Coastal Litter',
+      severity: 'low' as const,
+      summary: 'Three plastic bottles observed in Abu Dhabi 2026 coastal monitoring view.',
+      suggestedAction: 'Remove safely without blocking tidal flow.',
+    },
+  ];
+  for (const safe of safeAssessments) {
+    assert.equal(
+      assessmentContainsSensitiveLeak(safe, ''),
+      false,
+      `Expected safe summary to be allowed with empty note: ${safe.summary}`
+    );
+    assert.equal(
+      assessmentContainsSensitiveLeak(safe, 'شوهدت أثناء الجولة الصباحية'),
+      false,
+      `Expected safe summary to be allowed with unrelated Arabic note: ${safe.summary}`
+    );
+  }
+  // Safe shared mangrove vocabulary as a non-verbatim private note should not false-positive
+  assert.equal(
+    assessmentContainsSensitiveLeak(safeAssessments[0], 'أكياس الأشجار'),
+    false,
+    'Expected common Arabic mangrove terms in non-verbatim note not to false-positive'
+  );
+  // Verbatim private Arabic note echoed into summary must still be blocked
+  assert.equal(
+    assessmentContainsSensitiveLeak(
+      safeAssessments[0],
+      'أكياس بلاستيكية قرب الجذور'
+    ),
+    true,
+    'Expected verbatim private Arabic note echo to be blocked'
+  );
 });

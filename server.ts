@@ -27,7 +27,8 @@ import {
   verifyPassword,
   type AuthTokenPayload,
 } from './src/server/auth.ts';
-import { validateBase64Image } from './src/server/imageValidation.ts';
+import { decodeAndNormalizeImage } from './src/server/imageValidation.ts';
+import { parseTrustProxySetting } from './src/server/proxyConfig.ts';
 import { createPulseStore, type PulseStore } from './src/server/storage.ts';
 import {
   assessmentContainsSensitiveLeak,
@@ -41,7 +42,7 @@ import {
   setReportVerification,
   toggleReportResponder,
   toPublicReport,
-  validateAndBuildNewReport,
+  validateAndBuildNewReportAsync,
   ZoneDataError,
 } from './src/server/store.ts';
 import type {
@@ -220,9 +221,11 @@ export async function createApp(options: ServerOptions = {}) {
     options.loginRateLimit?.windowMs ?? 15 * 60 * 1000
   );
 
+  const trustProxy = parseTrustProxySetting(env.TRUST_PROXY);
+
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', trustProxy);
 
   // Baseline security headers
   app.use((req, res, next) => {
@@ -491,7 +494,7 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
 
-    const result = validateAndBuildNewReport(req.body, {
+    const result = await validateAndBuildNewReportAsync(req.body, {
       assessmentSigningSecret,
     });
     if (!result.ok) {
@@ -940,7 +943,10 @@ export async function createApp(options: ServerOptions = {}) {
     const note = normalizeNoteText(reqBody.note);
     const noteHash = hashNoteText(note);
 
-    const validatedImage = validateBase64Image(reqBody.imageBase64, reqBody.mimeType);
+    const validatedImage = await decodeAndNormalizeImage(
+      reqBody.imageBase64,
+      reqBody.mimeType
+    );
     if (!validatedImage.ok) {
       res.status(validatedImage.statusCode).json({ error: validatedImage.error });
       return;
