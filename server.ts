@@ -28,12 +28,14 @@ import {
   type AuthTokenPayload,
 } from './src/server/auth.ts';
 import { decodeAndNormalizeImage } from './src/server/imageValidation.ts';
+import { parsePrivacyContactEmail } from './src/server/privacyConfig.ts';
 import { parseTrustProxySetting } from './src/server/proxyConfig.ts';
 import { createPulseStore, type PulseStore } from './src/server/storage.ts';
 import {
   assessmentContainsSensitiveLeak,
   clearDemoReportsFromList,
   clearReportRecord,
+  deleteReportById,
   ensureAdminFromEnv,
   loadDemoReportsIntoList,
   loadZonesFile,
@@ -42,6 +44,7 @@ import {
   setReportVerification,
   toggleReportResponder,
   toPublicReport,
+  updateReportPrivacyFields,
   validateAndBuildNewReportAsync,
   ZoneDataError,
 } from './src/server/store.ts';
@@ -222,6 +225,7 @@ export async function createApp(options: ServerOptions = {}) {
   );
 
   const trustProxy = parseTrustProxySetting(env.TRUST_PROXY);
+  const privacyContactEmail = parsePrivacyContactEmail(env.PRIVACY_CONTACT_EMAIL);
 
   const app = express();
   app.disable('x-powered-by');
@@ -347,6 +351,7 @@ export async function createApp(options: ServerOptions = {}) {
       loginEnabled,
       user: auth ? sanitizeUser(auth.user) : null,
       demoEnabled,
+      privacyContactEmail,
     });
   });
 
@@ -653,6 +658,90 @@ export async function createApp(options: ServerOptions = {}) {
     }
   });
 
+  app.patch('/api/reports/:id', requireRole('admin'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
+      return;
+    }
+    const body = req.body as {
+      note?: unknown;
+      locationLabel?: unknown;
+      clearCoordinates?: unknown;
+    };
+    if (body?.note !== undefined && typeof body.note !== 'string') {
+      res.status(400).json({ error: 'Note must be text.' });
+      return;
+    }
+    if (body?.locationLabel !== undefined && typeof body.locationLabel !== 'string') {
+      res.status(400).json({ error: 'Location label must be text.' });
+      return;
+    }
+    if (body?.clearCoordinates !== undefined && typeof body.clearCoordinates !== 'boolean') {
+      res.status(400).json({ error: 'clearCoordinates must be a boolean.' });
+      return;
+    }
+
+    try {
+      const outcome = await store.mutateReports<ReportActionOutcome>((current) => {
+        const index = current.findIndex((r) => r.id === req.params.id);
+        if (index === -1) {
+          return {
+            next: current,
+            result: { status: 404, error: 'Report not found.' },
+          };
+        }
+        const updated = updateReportPrivacyFields(current[index], {
+          note: typeof body?.note === 'string' ? body.note : undefined,
+          locationLabel:
+            typeof body?.locationLabel === 'string' ? body.locationLabel : undefined,
+          clearCoordinates: body?.clearCoordinates === true,
+        });
+        if (!updated.ok) {
+          return {
+            next: current,
+            result: { status: 400, error: updated.error },
+          };
+        }
+        return {
+          next: [
+            ...current.slice(0, index),
+            updated.report,
+            ...current.slice(index + 1),
+          ],
+          result: { status: 200, report: updated.report },
+        };
+      });
+
+      if (outcome.status !== 200) {
+        res.status(outcome.status).json({ error: outcome.error });
+        return;
+      }
+      res.json({ report: outcome.report });
+    } catch (err) {
+      handleStorageError(res, 'PATCH /api/reports/:id', err);
+    }
+  });
+
+  app.delete('/api/reports/:id', requireRole('admin'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
+      return;
+    }
+    try {
+      const deleted = await store.mutateReports<boolean>((current) => {
+        const { found, next } = deleteReportById(current, req.params.id);
+        return { next, result: found };
+      });
+      if (!deleted) {
+        res.status(404).json({ error: 'Report not found.' });
+        return;
+      }
+      res.json({ ok: true, deletedId: req.params.id });
+    } catch (err) {
+      handleStorageError(res, 'DELETE /api/reports/:id', err);
+    }
+  });
+
   app.get('/api/staff', requireRole('admin'), (_req, res) => {
     res.json({
       staff: users.map(sanitizeUser),
@@ -921,7 +1010,17 @@ export async function createApp(options: ServerOptions = {}) {
       issueType?: unknown;
       note?: unknown;
       language?: unknown;
+      privacyConsent?: unknown;
     };
+
+    if (reqBody.privacyConsent !== true) {
+      res.status(400).json({
+        error:
+          'Privacy notice acknowledgement is required before AI analysis.',
+        assessmentSource: 'fallback',
+      });
+      return;
+    }
 
     if (typeof reqBody.issueType !== 'string' || !ALLOWED_ISSUE_TYPES.has(reqBody.issueType as IssueType)) {
       res.status(400).json({ error: 'Invalid issue type.' });

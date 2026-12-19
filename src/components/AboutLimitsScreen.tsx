@@ -1,12 +1,21 @@
-import { AlertCircle, Database, ShieldAlert } from 'lucide-react';
+import { AlertCircle, Database, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { PRIVACY_COPY } from '../lib/privacyCopy.ts';
 import type { Translations } from '../lib/i18n.ts';
+import type { Language } from '../types/report.ts';
 import { SeverityBadge } from './SeverityBadge.tsx';
 
 interface AboutLimitsScreenProps {
+  language: Language;
   t: Translations;
+  onOpenPrivacy: () => void;
 }
 
-export function AboutLimitsScreen({ t }: AboutLimitsScreenProps) {
+export function AboutLimitsScreen({
+  language,
+  t,
+  onOpenPrivacy,
+}: AboutLimitsScreenProps) {
+  const privacy = PRIVACY_COPY[language];
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div className="space-y-1.5">
@@ -130,6 +139,40 @@ export function AboutLimitsScreen({ t }: AboutLimitsScreenProps) {
         <p className="text-sm sm:text-base leading-relaxed text-teal-950 font-medium">
           {t.about.serverStorageNote}
         </p>
+      </section>
+
+      <section
+        className="rounded-3xl bg-white border border-amber-300/80 p-4 sm:p-7 shadow-xs space-y-3"
+        data-testid="about-responsible-ai-section"
+      >
+        <div className="flex items-center gap-2.5 text-teal-950">
+          <AlertCircle className="h-5 w-5 text-amber-700 shrink-0" aria-hidden="true" />
+          <h2 className="text-lg font-semibold">{privacy.responsibleAi.title}</h2>
+        </div>
+        <ul className="space-y-2 text-sm sm:text-base leading-relaxed text-teal-950/85 list-disc ps-5">
+          {privacy.responsibleAi.points.map((point) => (
+            <li key={point}>{point}</li>
+          ))}
+        </ul>
+      </section>
+
+      <section className="rounded-3xl bg-white border border-teal-950/10 p-4 sm:p-7 shadow-xs space-y-3">
+        <div className="flex items-center gap-2.5 text-teal-950">
+          <ShieldCheck className="h-5 w-5 text-teal-700 shrink-0" aria-hidden="true" />
+          <h2 className="text-lg font-semibold">{privacy.aboutPrivacyLinkTitle}</h2>
+        </div>
+        <p className="text-sm sm:text-base leading-relaxed text-teal-950/80">
+          {privacy.aboutPrivacyLinkBody}
+        </p>
+        <button
+          type="button"
+          onClick={onOpenPrivacy}
+          data-testid="about-privacy-policy-link"
+          className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-teal-700/30 bg-teal-50 px-4 py-2 text-sm font-semibold text-teal-900 hover:bg-teal-100 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+        >
+          <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{privacy.aboutPrivacyLinkBtn}</span>
+        </button>
       </section>
     </div>
   );

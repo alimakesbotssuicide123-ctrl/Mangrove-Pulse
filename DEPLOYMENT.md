@@ -14,6 +14,7 @@ Configure these variables in your runtime environment (never commit real secrets
 | `STORAGE_BACKEND` | Optional | Defaults to `json` (`JsonFileStore`). Any external backend requires plugging a database adapter into `src/server/storage.ts`. |
 | `DATA_DIR` | Optional | Overrides the directory used by `JsonFileStore` (default `./data`). |
 | `TRUST_PROXY` | Optional | Reverse-proxy trust for `req.ip` and IP rate limiters. Defaults to `false` (ignores `X-Forwarded-For`). Accepts `false`, `true`, a non-negative integer hop count (e.g. `1`), or comma-separated IPs, CIDR subnets, or `loopback`/`linklocal`/`uniquelocal`. Invalid values fail startup immediately. |
+| `PRIVACY_CONTACT_EMAIL` | Recommended before launch | Contact email displayed on the bilingual Privacy Policy page. If unset or invalid, the UI hides any email link and explicitly notes that a contact channel must be configured (never fabricates an address). |
 
 > **Reverse-proxy guidance:** Leave `TRUST_PROXY=false` for direct local runs so callers cannot spoof `X-Forwarded-For` to bypass rate limits. Behind a single reverse proxy/load balancer, set `TRUST_PROXY=1`. Behind known internal proxies, prefer explicit IP/CIDR allowlists (e.g., `TRUST_PROXY=10.0.0.0/8,172.16.0.0/12` or `TRUST_PROXY=loopback`). Avoid `TRUST_PROXY=true` unless direct untrusted traffic to the Node process is blocked at the network layer.
 
@@ -73,4 +74,14 @@ Because this runtime has no external database credentials or drivers installed, 
 - **Unicode & Arabic privacy screening**: Public location labels and AI assessments normalize Arabic-Indic (`٠–٩`), Eastern Arabic-Indic (`۰–۹`), fullwidth digits, Arabic punctuation, primes, dashes, and invisible bidi/zero-width marks before screening for coordinates, phones, URLs, emails, addresses, and UAE-style vehicle plates (English & Arabic). Safe Arabic environmental descriptions remain allowed.
 - **Bearer token in `sessionStorage`**: The web client stores the signed Bearer token in `window.sessionStorage` (tab-scoped and cleared on logout). This avoids third-party cookie issues in embedded frames and lets Demo Mode survive page refreshes, but an XSS vulnerability could read the token. Production deployments behind a dedicated origin should consider migrating to `HttpOnly; Secure; SameSite=Lax` cookies with CSRF protection.
 - **In-memory IP rate limiting**: Rate limiters (`createIpRateLimiter`) are per-process and bounded in memory. Multi-instance production deployments should enforce rate limiting at the API gateway/load balancer or in Redis.
+
+## 7. Privacy, Data Protection & Responsible AI Deployment Requirements
+
+- **Not certified**: Mangrove Pulse is a conservation-support prototype designed with privacy and responsible-data-handling principles in mind, referencing UAE Federal Decree-Law No. 45 of 2021 (PDPL) and Federal Decree by Law No. 26 of 2025 Regarding Child Digital Safety. It has **not** been independently certified for legal compliance.
+- **Data sent to Gemini**: `/api/analyze-report` sends only the EXIF-stripped normalized image, `issueType`, and `language` (with `store: false`). Private notes, manual location labels, GPS coordinates, names, emails, and phone numbers are never sent to Gemini.
+- **Cross-border processing**: The development preview runs on `europe-west2.run.app` (outside the UAE), and neither UAE data residency nor Gemini's exact processing region/provider retention guarantees can be verified from this codebase.
+- **Retention & encryption gaps**: Reports have **no automatic expiry/deletion schedule** and **no application-level encryption at rest**. Configure a formal retention schedule, durable encrypted storage, and `PRIVACY_CONTACT_EMAIL` before public deployment.
+- **Child safety / age assurance**: Submissions containing personal data of children under 13 are prohibited until a verifiable caregiver-consent and withdrawal workflow is implemented. A self-declaration checkbox is **not** verifiable age assurance.
+- **Manual admin data rights**: Users receive a Report Reference ID on confirmation. Authorised administrators can search by ID/zone/location/note in the Admin dashboard to edit/redact `note` and `location.label`, clear exact GPS coordinates (`PATCH /api/reports/:id`), or permanently delete a report and its photo (`DELETE /api/reports/:id`). Requests are not automated self-service.
+
 

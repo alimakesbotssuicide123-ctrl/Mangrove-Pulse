@@ -5,6 +5,7 @@ import { AiResultScreen } from './components/AiResultScreen.tsx';
 import { HomeScreen } from './components/HomeScreen.tsx';
 import { MobileTabBar } from './components/MobileTabBar.tsx';
 import { PriorityListScreen } from './components/PriorityListScreen.tsx';
+import { PrivacyPolicyScreen } from './components/PrivacyPolicyScreen.tsx';
 import { ReportFormScreen, type ReportSubmissionPayload } from './components/ReportFormScreen.tsx';
 import { ReportListScreen } from './components/ReportListScreen.tsx';
 import { StaffLoginScreen } from './components/StaffLoginScreen.tsx';
@@ -13,6 +14,7 @@ import { VisitorTipsScreen } from './components/VisitorTipsScreen.tsx';
 import { ZoneDetailScreen } from './components/ZoneDetailScreen.tsx';
 import { buildFallbackAssessment, normalizeAiAssessment } from './lib/aiSchema.ts';
 import { TRANSLATIONS } from './lib/i18n.ts';
+import { PRIVACY_COPY } from './lib/privacyCopy.ts';
 import { AL_DHAFRA_ZONE_LOCATIONS } from './lib/zoneLocations.ts';
 import {
   buildZoneRanking,
@@ -57,6 +59,7 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string>(getInitialToken);
   const [currentUser, setCurrentUser] = useState<PublicUser | null>(null);
   const [loginEnabled, setLoginEnabled] = useState<boolean>(true);
+  const [privacyContactEmail, setPrivacyContactEmail] = useState<string | null>(null);
   const [demoEnabled, setDemoEnabled] = useState<boolean>(false);
   const [demoZones, setDemoZones] = useState<MangroveZone[]>([]);
   const [isLoadingDemoZones, setIsLoadingDemoZones] = useState<boolean>(false);
@@ -150,9 +153,15 @@ export default function App() {
           loginEnabled?: boolean;
           user?: PublicUser | null;
           demoEnabled?: boolean;
+          privacyContactEmail?: string | null;
         }) => {
           if (!active) return;
           setLoginEnabled(data.loginEnabled !== false);
+          setPrivacyContactEmail(
+            typeof data.privacyContactEmail === 'string' && data.privacyContactEmail.trim()
+              ? data.privacyContactEmail.trim()
+              : null
+          );
           if (data.user) {
             setCurrentUser(data.user);
             setDemoEnabled(
@@ -451,6 +460,55 @@ export default function App() {
     }
   }
 
+  async function handleUpdateReportPrivacy(
+    reportId: string,
+    patch: { note?: string; locationLabel?: string; clearCoordinates?: boolean }
+  ): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/reports/${reportId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify(patch),
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return false;
+      }
+      if (!res.ok) {
+        return false;
+      }
+      const data = (await res.json()) as { report: MangroveReport };
+      mergeUpdatedReport(data.report);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleDeleteReport(reportId: string): Promise<boolean> {
+    try {
+      const res = await fetch(`/api/reports/${reportId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.status === 401) {
+        handleAuthExpired();
+        return false;
+      }
+      if (!res.ok) {
+        return false;
+      }
+      setReports((prev) => prev.filter((r) => r.id !== reportId));
+      setLatestReport((prev) => (prev && prev.id === reportId ? null : prev));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function handleSubmitReport(payload: ReportSubmissionPayload) {
     setIsAnalyzing(true);
     setSaveError(null);
@@ -482,6 +540,7 @@ export default function App() {
           issueType: payload.issueType,
           note: payload.note,
           language,
+          privacyConsent: payload.privacyConsent,
         }),
       });
 
@@ -544,6 +603,7 @@ export default function App() {
           note: payload.note,
           location: payload.location,
           language,
+          privacyConsent: payload.privacyConsent,
           ...(assessmentToken ? { assessmentToken } : {}),
         }),
       });
@@ -630,9 +690,11 @@ export default function App() {
 
         {screen === 'report' && (
           <ReportFormScreen
+            language={language}
             t={t}
             isSubmitting={isAnalyzing}
             onSubmitReport={handleSubmitReport}
+            onOpenPrivacy={() => handleNavigate('privacy')}
           />
         )}
 
@@ -668,7 +730,21 @@ export default function App() {
 
         {screen === 'tips' && <VisitorTipsScreen t={t} />}
 
-        {screen === 'about' && <AboutLimitsScreen t={t} />}
+        {screen === 'about' && (
+          <AboutLimitsScreen
+            language={language}
+            t={t}
+            onOpenPrivacy={() => handleNavigate('privacy')}
+          />
+        )}
+
+        {screen === 'privacy' && (
+          <PrivacyPolicyScreen
+            language={language}
+            privacyContactEmail={privacyContactEmail}
+            onBack={() => handleNavigate('home')}
+          />
+        )}
 
         {screen === 'staff-login' && (
           <StaffLoginScreen
@@ -695,14 +771,38 @@ export default function App() {
             onSelectZone={handleSelectZone}
             onLoadSamples={handleLoadSamples}
             onClearSamples={handleClearSamples}
+            onUpdateReportPrivacy={handleUpdateReportPrivacy}
+            onDeleteReport={handleDeleteReport}
             onAuthExpired={handleAuthExpired}
           />
         )}
+
+        {/* Compact mobile footer link above bottom tab bar */}
+        <div className="md:hidden mt-8 pt-4 border-t border-teal-950/10 text-center space-y-1.5 text-xs text-teal-900/70">
+          <p>{t.footerNote}</p>
+          <button
+            type="button"
+            onClick={() => handleNavigate('privacy')}
+            data-testid="mobile-footer-privacy-link"
+            className="inline-flex min-h-[36px] items-center font-semibold text-teal-800 underline underline-offset-4 hover:text-teal-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded"
+          >
+            {PRIVACY_COPY[language].footerLink}
+          </button>
+        </div>
       </main>
 
       <footer className="hidden md:block border-t border-teal-950/10 bg-white/60 py-5">
-        <div className="mx-auto max-w-5xl px-6 text-center text-xs text-teal-900/65">
-          {t.footerNote}
+        <div className="mx-auto max-w-5xl px-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-teal-900/65">
+          <span>{t.footerNote}</span>
+          <span aria-hidden="true">·</span>
+          <button
+            type="button"
+            onClick={() => handleNavigate('privacy')}
+            data-testid="footer-privacy-link"
+            className="font-semibold text-teal-800 underline underline-offset-4 hover:text-teal-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded"
+          >
+            {PRIVACY_COPY[language].footerLink}
+          </button>
         </div>
       </footer>
 

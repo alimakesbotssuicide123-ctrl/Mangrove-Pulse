@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/aiSchema.test.ts src/lib/reportUtils.test.ts src/lib/zoneRisk.test.ts src/server/auth.test.ts src/server/proxy.test.ts src/server/imageValidation.test.ts src/server/store.test.ts"
+    "test": "tsx --test src/lib/aiSchema.test.ts src/lib/reportUtils.test.ts src/lib/zoneRisk.test.ts src/server/auth.test.ts src/server/proxy.test.ts src/server/imageValidation.test.ts src/server/store.test.ts src/server/privacy.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -1,5 +1,6 @@
 import { Activity, AlertTriangle, CheckCircle2, ClipboardList, ExternalLink, Info, Loader2, MapPin, PlusCircle, ShieldAlert, Sparkles } from 'lucide-react';
 import { buildGoogleMapsUrl, resolveVerificationStatus } from '../lib/reportUtils.ts';
+import { PRIVACY_COPY } from '../lib/privacyCopy.ts';
 import type { Translations } from '../lib/i18n.ts';
 import { AL_DHAFRA_ZONE_LOCATIONS } from '../lib/zoneLocations.ts';
 import { resolveReportZoneId } from '../lib/zoneRisk.ts';
@@ -69,6 +70,8 @@ export function AiResultScreen({
 
   const isFallback = report.assessmentSource === 'fallback' || report.usedFallback;
   const verificationStatus = resolveVerificationStatus(report);
+  const privacy = PRIVACY_COPY[language];
+  const isSavedOnServer = !saveError && !report.id.startsWith('pending-');
 
   return (
     <div className="mx-auto max-w-2xl space-y-5">
@@ -200,7 +203,32 @@ export function AiResultScreen({
                 <ExternalLink className="h-4 w-4 shrink-0" aria-hidden="true" />
               </a>
             </div>
+
+            {isSavedOnServer && (
+              <div className="pt-4">
+                <dt className="text-xs font-semibold text-teal-900/65">
+                  {privacy.submissionNotice.reportIdLabel}
+                </dt>
+                <dd
+                  data-testid="result-report-id"
+                  className="mt-1 font-mono text-xs sm:text-sm text-teal-950 break-all"
+                >
+                  {report.id}
+                </dd>
+                <p className="mt-1 text-xs text-teal-900/70">
+                  {privacy.submissionNotice.reportIdHint}
+                </p>
+              </div>
+            )}
           </dl>
+
+          <div
+            role="note"
+            data-testid="result-responsible-ai-disclaimer"
+            className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs sm:text-sm leading-relaxed text-amber-950"
+          >
+            {privacy.responsibleAi.shortNotice}
+          </div>
 
           <div
             className={`grid grid-cols-1 gap-3 pt-2 ${

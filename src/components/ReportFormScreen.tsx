@@ -6,14 +6,17 @@ import {
   Droplets,
   LocateFixed,
   MapPin,
+  ShieldCheck,
   Sprout,
   Trash2,
   Trees,
+  X,
 } from 'lucide-react';
 import { compressImageFile, ImageTooLargeError } from '../lib/imageUtils.ts';
+import { PRIVACY_COPY } from '../lib/privacyCopy.ts';
 import { validateReportInput } from '../lib/reportUtils.ts';
 import type { Translations } from '../lib/i18n.ts';
-import type { IssueType, ReportLocation } from '../types/report.ts';
+import type { IssueType, Language, ReportLocation } from '../types/report.ts';
 
 export interface ReportSubmissionPayload {
   issueType: IssueType;
@@ -22,12 +25,15 @@ export interface ReportSubmissionPayload {
   mimeType: string;
   note: string;
   location: ReportLocation;
+  privacyConsent: boolean;
 }
 
 interface ReportFormScreenProps {
+  language: Language;
   t: Translations;
   isSubmitting: boolean;
   onSubmitReport: (payload: ReportSubmissionPayload) => void;
+  onOpenPrivacy: () => void;
 }
 
 const ISSUE_OPTIONS: Array<{
@@ -42,10 +48,13 @@ const ISSUE_OPTIONS: Array<{
 ];
 
 export function ReportFormScreen({
+  language,
   t,
   isSubmitting,
   onSubmitReport,
+  onOpenPrivacy,
 }: ReportFormScreenProps) {
+  const privacy = PRIVACY_COPY[language].submissionNotice;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [issueType, setIssueType] = useState<IssueType>('litter');
   const [photoDataUrl, setPhotoDataUrl] = useState('');
@@ -55,6 +64,7 @@ export function ReportFormScreen({
   const [manualLocation, setManualLocation] = useState('');
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'loading' | 'captured' | 'error'>('idle');
+  const [privacyConsent, setPrivacyConsent] = useState(false);
   const [formErrors, setFormErrors] = useState<string[]>([]);
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
@@ -108,12 +118,16 @@ export function ReportFormScreen({
       lng: coords?.lng,
     });
 
-    if (validation.length > 0) {
-      const messages = validation.map((err) =>
-        err === 'missing_photo'
-          ? t.reportForm.errorMissingPhoto
-          : t.reportForm.errorMissingLocation
-      );
+    const messages = validation.map((err) =>
+      err === 'missing_photo'
+        ? t.reportForm.errorMissingPhoto
+        : t.reportForm.errorMissingLocation
+    );
+    if (!privacyConsent) {
+      messages.push(privacy.errorMissingConsent);
+    }
+
+    if (messages.length > 0) {
       setFormErrors(messages);
       return;
     }
@@ -135,6 +149,7 @@ export function ReportFormScreen({
       mimeType,
       note: note.trim(),
       location,
+      privacyConsent: true,
     });
   }
 
@@ -283,12 +298,26 @@ export function ReportFormScreen({
           </button>
 
           {gpsStatus === 'captured' && coords && (
-            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-800 tabular-nums">
-              <MapPin className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                {t.reportForm.gpsCaptured} ({coords.lat.toFixed(4)}, {coords.lng.toFixed(4)})
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-800 tabular-nums">
+                <MapPin className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {t.reportForm.gpsCaptured} ({coords.lat.toFixed(4)}, {coords.lng.toFixed(4)})
+                </span>
               </span>
-            </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setCoords(null);
+                  setGpsStatus('idle');
+                }}
+                data-testid="clear-gps-button"
+                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-teal-900/15 bg-white px-2.5 py-1 text-xs font-semibold text-teal-900 hover:bg-teal-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+              >
+                <X className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{privacy.clearGpsBtn}</span>
+              </button>
+            </div>
           )}
 
           {gpsStatus === 'error' && (
@@ -297,6 +326,10 @@ export function ReportFormScreen({
             </span>
           )}
         </div>
+
+        <p className="text-xs text-teal-900/70 leading-relaxed">
+          {privacy.gpsOptionalNote}
+        </p>
 
         <div className="space-y-1.5">
           <label
@@ -316,6 +349,59 @@ export function ReportFormScreen({
         </div>
       </div>
 
+      {/* Privacy Notice & Separate Required Acknowledgement */}
+      <section
+        aria-labelledby="submission-privacy-heading"
+        data-testid="submission-privacy-notice"
+        className="rounded-2xl border border-teal-950/15 bg-teal-50/50 p-4 space-y-3"
+      >
+        <div className="flex items-center gap-2 text-teal-950">
+          <ShieldCheck className="h-4.5 w-4.5 text-teal-700 shrink-0" aria-hidden="true" />
+          <h2 id="submission-privacy-heading" className="text-sm font-semibold">
+            {privacy.title}
+          </h2>
+        </div>
+
+        <ul className="space-y-1.5 text-xs sm:text-sm leading-relaxed text-teal-950/85 list-disc ps-5">
+          {privacy.bullets.map((bullet) => (
+            <li key={bullet}>{bullet}</li>
+          ))}
+        </ul>
+
+        <button
+          type="button"
+          onClick={onOpenPrivacy}
+          data-testid="report-form-privacy-link"
+          className="inline-flex min-h-[36px] items-center text-xs sm:text-sm font-semibold text-teal-800 underline underline-offset-4 hover:text-teal-950 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 rounded"
+        >
+          {privacy.readPolicyLink}
+        </button>
+
+        <label
+          htmlFor="report-privacy-consent"
+          className="flex items-start gap-3 rounded-xl border border-teal-950/15 bg-white p-3 cursor-pointer"
+        >
+          <input
+            id="report-privacy-consent"
+            data-testid="report-privacy-consent"
+            type="checkbox"
+            checked={privacyConsent}
+            onChange={(e) => {
+              setPrivacyConsent(e.target.checked);
+              if (e.target.checked) {
+                setFormErrors((prev) =>
+                  prev.filter((msg) => msg !== privacy.errorMissingConsent)
+                );
+              }
+            }}
+            className="mt-1 h-4.5 w-4.5 shrink-0 rounded border-teal-900/30 text-teal-700 focus:ring-teal-700"
+          />
+          <span className="text-xs sm:text-sm leading-relaxed text-teal-950">
+            {privacy.checkboxLabel}
+          </span>
+        </label>
+      </section>
+
       {/* Validation Errors */}
       {formErrors.length > 0 && (
         <div
@@ -332,6 +418,7 @@ export function ReportFormScreen({
       <button
         type="submit"
         disabled={isSubmitting}
+        data-testid="report-submit-button"
         className="w-full min-h-[52px] rounded-2xl bg-teal-700 px-6 py-3.5 text-base font-semibold text-white hover:bg-teal-800 active:scale-[0.99] disabled:opacity-60 transition-all shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
       >
         {isSubmitting ? t.reportForm.submittingButton : t.reportForm.submitButton}

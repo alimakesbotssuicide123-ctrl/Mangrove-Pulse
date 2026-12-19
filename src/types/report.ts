@@ -82,6 +82,8 @@ export interface MangroveReport {
   coordinatesRedacted?: boolean;
   noteRedacted?: boolean;
   photoRedacted?: boolean;
+  privacyConsentAt?: string;
+  privacyNoticeVersion?: string;
 }
 
 export interface ZoneMonthlyPoint {
@@ -136,5 +138,6 @@ export type ScreenId =
   | 'reports'
   | 'tips'
   | 'about'
+  | 'privacy'
   | 'staff-login'
   | 'admin';

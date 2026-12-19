@@ -173,6 +173,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
       photoDataUrl: VALID_JPEG_DATA_URL,
       note: 'Secret visitor phone 555-0199',
       location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      privacyConsent: true,
       assessment: {
         issue: 'FORGED ISSUE',
         severity: 'high',
@@ -218,6 +219,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
       photoDataUrl: VALID_JPEG_DATA_URL,
       note: 'Near boardwalk',
       location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      privacyConsent: true,
       assessmentToken: validToken,
     },
     { assessmentSigningSecret: assessmentSecret }
@@ -237,6 +239,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
       photoDataUrl: VALID_JPEG_DATA_URL,
       note: 'Near boardwalk - EDITED',
       location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      privacyConsent: true,
       assessmentToken: validToken,
     },
     { assessmentSigningSecret: assessmentSecret }
@@ -254,6 +257,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
       photoDataUrl: VALID_PNG_DATA_URL,
       note: 'Near boardwalk',
       location: { label: 'Mirfa Lagoon' },
+      privacyConsent: true,
       assessmentToken: validToken,
     },
     { assessmentSigningSecret: assessmentSecret }
@@ -270,6 +274,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
     photoDataUrl: VALID_JPEG_DATA_URL,
     note: '',
     location: { label: 'Mirfa', lat: 24.104 },
+    privacyConsent: true,
   });
   assert.equal(halfCoords.ok, false);
   if (!halfCoords.ok) assert.equal(halfCoords.statusCode, 400);
@@ -280,6 +285,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
     photoDataUrl: `data:image/jpeg;base64,${'A'.repeat(MAX_IMAGE_DATA_URL_BYTES + 100)}`,
     note: '',
     location: { label: 'Mirfa Lagoon' },
+    privacyConsent: true,
   });
   assert.equal(tooLarge.ok, false);
   if (!tooLarge.ok) assert.equal(tooLarge.statusCode, 413);
@@ -291,6 +297,7 @@ test('toPublicReport strips exact GPS, photos, visitor notes, and private staff 
     photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Private phone number 050-123-4567',
     location: { label: '24.10400, 53.48600', lat: 24.104, lng: 53.486 },
+    privacyConsent: true,
   });
   assert.equal(built.ok, true);
   if (!built.ok) return;
@@ -334,6 +341,7 @@ test('respond, clear, and reopen transitions update report status cleanly', () =
     photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Oil spotted',
     location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+    privacyConsent: true,
   });
   assert.equal(built.ok, true);
   if (!built.ok) return;
@@ -516,6 +524,7 @@ test('end-to-end API routes enforce RBAC, privacy, integrity, revocation, rate l
       photoDataUrl: VALID_JPEG_DATA_URL,
       note: 'Nets on shore - call 055-000-1111',
       location: { label: '24.10400, 53.48600', lat: 24.104, lng: 53.486 },
+      privacyConsent: true,
       assessment: {
         issue: 'FORGED',
         severity: 'high',
@@ -887,6 +896,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         imageBase64: VALID_JPEG_BASE64,
         note: 'Strong smell',
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(okRes.status, 200);
@@ -909,6 +919,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         note: 'Strong smell',
         location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
         language: 'en',
+        privacyConsent: true,
         assessmentToken: okData.assessmentToken,
       }),
     });
@@ -929,6 +940,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/svg+xml',
         imageBase64: Buffer.from('<svg></svg>').toString('base64'),
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(svgRes.status, 400);
@@ -942,6 +954,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/png',
         imageBase64: VALID_JPEG_BASE64,
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(badBytesRes.status, 400);
@@ -955,6 +968,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/jpeg',
         imageBase64: VALID_JPEG_BASE64,
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(badIssueRes.status, 400);
@@ -969,6 +983,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/jpeg',
         imageBase64: VALID_JPEG_BASE64,
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(failRes.status, 502);
@@ -985,6 +1000,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/jpeg',
         imageBase64: VALID_JPEG_BASE64,
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(slowRes.status, 504);
@@ -1000,6 +1016,7 @@ test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handl
         mimeType: 'image/jpeg',
         imageBase64: VALID_JPEG_BASE64,
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(rlRes.status, 429);
@@ -1190,6 +1207,7 @@ test('JsonFileStore serializes concurrent writes safely and quarantines corrupt 
             photoDataUrl: VALID_JPEG_DATA_URL,
             note: `Report #${idx}`,
             location: { label: 'Mirfa Lagoon' },
+            privacyConsent: true,
           });
           if (!built.ok) throw new Error('expected valid');
           return { next: [built.report, ...current], result: built.report.id };
@@ -1217,6 +1235,7 @@ test('saveReportsFile and loadReportsFile round-trip on disk', () => {
     photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Disk test',
     location: { label: 'Mirfa Lagoon' },
+    privacyConsent: true,
   });
   assert.equal(built.ok, true);
   if (built.ok) {
@@ -1267,6 +1286,7 @@ test('near-max raw image (~1.5 MB decoded / ~2.0 MB base64) passes BOTH /api/ana
         imageBase64: nearMaxBase64,
         note: 'Large phone photo near shore',
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(analyzeRes.status, 200);
@@ -1287,6 +1307,7 @@ test('near-max raw image (~1.5 MB decoded / ~2.0 MB base64) passes BOTH /api/ana
         note: 'Large phone photo near shore',
         location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
         language: 'en',
+        privacyConsent: true,
         assessmentToken: analyzed.assessmentToken,
       }),
     });
@@ -1307,6 +1328,7 @@ test('near-max raw image (~1.5 MB decoded / ~2.0 MB base64) passes BOTH /api/ana
         note: 'Modified note after analysis',
         location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
         language: 'en',
+        privacyConsent: true,
         assessmentToken: analyzed.assessmentToken,
       }),
     });
@@ -1368,6 +1390,7 @@ test('sanitizePublicLocationLabel and toPublicReport redact manual street addres
     photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Private gate code 88421',
     location: { label: 'Villa 14, Corniche Street, Gate 3' },
+    privacyConsent: true,
   });
   assert.equal(built.ok, true);
   if (!built.ok) return;
@@ -1425,6 +1448,7 @@ test('POST /api/analyze-report never sends private visitor note to AI and reject
         imageBase64: VALID_JPEG_BASE64,
         note: 'Khalid private phone 050-555-0199',
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(safeRes.status, 200);
@@ -1441,6 +1465,7 @@ test('POST /api/analyze-report never sends private visitor note to AI and reject
         imageBase64: VALID_JPEG_BASE64,
         note: 'Khalid private phone 050-555-0199',
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(leakRes.status, 502);
@@ -1454,6 +1479,7 @@ test('POST /api/analyze-report never sends private visitor note to AI and reject
       photoDataUrl: VALID_JPEG_DATA_URL,
       note: 'Call Mariam at 055-222-3333',
       location: { label: 'Mirfa Lagoon' },
+      privacyConsent: true,
     });
     assert.equal(legacyBuilt.ok, true);
     if (legacyBuilt.ok) {

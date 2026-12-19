@@ -333,6 +333,12 @@ export function ReportListScreen({
                         </p>
                       )
                     )}
+
+                    {isStaff && (
+                      <p className="text-[11px] text-teal-900/60 font-mono truncate">
+                        ID: {report.id}
+                      </p>
+                    )}
                   </div>
                 </div>
 

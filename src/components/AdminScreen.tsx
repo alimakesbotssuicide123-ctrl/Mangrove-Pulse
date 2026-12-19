@@ -18,6 +18,7 @@ import type {
   PublicUser,
   ZoneRiskBreakdown,
 } from '../types/report.ts';
+import { AdminPrivacySection } from './AdminPrivacySection.tsx';
 import { SeverityBadge } from './SeverityBadge.tsx';
 
 interface AdminScreenProps {
@@ -33,6 +34,11 @@ interface AdminScreenProps {
   onSelectZone: (zoneId: string) => void;
   onLoadSamples: () => Promise<void>;
   onClearSamples: () => Promise<void>;
+  onUpdateReportPrivacy: (
+    reportId: string,
+    patch: { note?: string; locationLabel?: string; clearCoordinates?: boolean }
+  ) => Promise<boolean>;
+  onDeleteReport: (reportId: string) => Promise<boolean>;
   onAuthExpired: () => void;
 }
 
@@ -49,6 +55,8 @@ export function AdminScreen({
   onSelectZone,
   onLoadSamples,
   onClearSamples,
+  onUpdateReportPrivacy,
+  onDeleteReport,
   onAuthExpired,
 }: AdminScreenProps) {
   const [staffList, setStaffList] = useState<PublicUser[]>([]);
@@ -681,6 +689,13 @@ export function AdminScreen({
           )}
         </section>
       </div>
+
+      <AdminPrivacySection
+        language={language}
+        reports={reports}
+        onUpdateReportPrivacy={onUpdateReportPrivacy}
+        onDeleteReport={onDeleteReport}
+      />
     </div>
   );
 }

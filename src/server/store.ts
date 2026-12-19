@@ -35,6 +35,7 @@ import {
   decodeAndNormalizeImageDataUrl,
   validateImageDataUrl,
 } from './imageValidation.ts';
+import { PRIVACY_NOTICE_VERSION } from './privacyConfig.ts';
 
 export const MAX_REPORT_PAYLOAD_BYTES = MAX_REPORT_REQUEST_BODY_BYTES;
 export const EXPECTED_DEMO_ZONE_COUNT = 6;
@@ -803,6 +804,14 @@ function precheckReportBody(
   ) {
     return { ok: false, statusCode: 400, error: 'Invalid issue type.' };
   }
+  if (body.privacyConsent !== true) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error:
+        'Privacy notice acknowledgement is required before submitting a report.',
+    };
+  }
   return { ok: true, body };
 }
 
@@ -990,9 +999,87 @@ function buildValidatedReportFromImage(
     assessment,
     assessmentSource,
     usedFallback: assessmentSource === 'fallback',
+    privacyConsentAt: nowIso,
+    privacyNoticeVersion: PRIVACY_NOTICE_VERSION,
   };
 
   return { ok: true, report };
+}
+
+export interface ReportPrivacyPatch {
+  note?: string;
+  locationLabel?: string;
+  clearCoordinates?: boolean;
+}
+
+export function updateReportPrivacyFields(
+  report: MangroveReport,
+  patch: ReportPrivacyPatch
+): { ok: true; report: MangroveReport } | { ok: false; error: string } {
+  const normalized = normalizeReportRecord(report);
+  const nextLocation: ReportLocation = { ...normalized.location };
+
+  if (patch.clearCoordinates === true) {
+    delete nextLocation.lat;
+    delete nextLocation.lng;
+    if (
+      !patch.locationLabel &&
+      (EMBEDDED_COORDS_RE.test(normalizeForPrivacyCheck(nextLocation.label)) ||
+        DMS_COORDS_RE.test(normalizeForPrivacyCheck(nextLocation.label)))
+    ) {
+      nextLocation.label = 'Al Dhafra (location redacted by admin)';
+    }
+  }
+
+  if (patch.locationLabel !== undefined) {
+    if (typeof patch.locationLabel !== 'string') {
+      return { ok: false, error: 'Location label must be text.' };
+    }
+    const trimmedLabel = patch.locationLabel.trim().slice(0, MAX_LOCATION_LABEL_LENGTH);
+    if (!trimmedLabel && nextLocation.lat === undefined && nextLocation.lng === undefined) {
+      return {
+        ok: false,
+        error: 'Location label cannot be empty when coordinates are cleared.',
+      };
+    }
+    if (trimmedLabel) {
+      nextLocation.label = trimmedLabel;
+    }
+  }
+
+  let nextNote = normalized.note;
+  if (patch.note !== undefined) {
+    if (typeof patch.note !== 'string') {
+      return { ok: false, error: 'Note must be text.' };
+    }
+    nextNote = normalizeNoteText(patch.note);
+  }
+
+  const nearest = findNearestZone(nextLocation);
+
+  return {
+    ok: true,
+    report: {
+      ...normalized,
+      note: nextNote,
+      location: nextLocation,
+      zoneId: nearest.zone?.id ?? null,
+    },
+  };
+}
+
+export function deleteReportById(
+  reports: MangroveReport[],
+  reportId: string
+): { found: boolean; next: MangroveReport[] } {
+  const index = reports.findIndex((r) => r.id === reportId);
+  if (index === -1) {
+    return { found: false, next: reports };
+  }
+  return {
+    found: true,
+    next: [...reports.slice(0, index), ...reports.slice(index + 1)],
+  };
 }
 
 export function toggleReportResponder(

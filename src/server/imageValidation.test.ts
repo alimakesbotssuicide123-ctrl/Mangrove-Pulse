@@ -191,6 +191,7 @@ test('Phase 3 end-to-end: EXIF-laden photo passes /api/analyze-report -> /api/re
         imageBase64: exifBase64,
         note: 'Private visitor note',
         language: 'en',
+        privacyConsent: true,
       }),
     });
     assert.equal(analyzeRes.status, 200);
@@ -213,6 +214,7 @@ test('Phase 3 end-to-end: EXIF-laden photo passes /api/analyze-report -> /api/re
         note: 'Private visitor note',
         location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
         language: 'en',
+        privacyConsent: true,
         assessmentToken: analyzed.assessmentToken,
       }),
     });
@@ -255,6 +257,7 @@ test('Phase 3 end-to-end: EXIF-laden photo passes /api/analyze-report -> /api/re
         note: 'Private visitor note',
         location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
         language: 'en',
+        privacyConsent: true,
         assessmentToken: analyzed.assessmentToken,
       }),
     });
