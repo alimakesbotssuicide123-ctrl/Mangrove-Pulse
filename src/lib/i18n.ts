@@ -67,6 +67,7 @@ export interface Translations {
     errorMissingPhoto: string;
     errorMissingLocation: string;
     errorImageRead: string;
+    errorImageTooLarge: string;
   };
   issues: Record<IssueType, string>;
   severity: Record<Severity, string>;
@@ -336,6 +337,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       errorMissingLocation:
         'Please share GPS coordinates or enter a location name.',
       errorImageRead: 'Could not process this image. Please try another photo.',
+      errorImageTooLarge: 'This photo exceeds the 1.5 MB limit. Please choose a smaller image.',
     },
     issues: {
       litter: 'Litter',
@@ -741,6 +743,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       errorMissingPhoto: 'يرجى إرفاق صورة قبل إرسال البلاغ.',
       errorMissingLocation: 'يرجى تحديد الموقع عبر GPS أو كتابة اسم المنطقة.',
       errorImageRead: 'تعذر قراءة الصورة، يرجى اختيار صورة أخرى.',
+      errorImageTooLarge: 'يتجاوز حجم هذه الصورة الحد المسموح به (1.5 ميجابايت). يرجى اختيار صورة أصغر.',
     },
     issues: {
       litter: 'نفايات',

@@ -11,10 +11,16 @@ import express, {
 import { GoogleGenAI } from '@google/genai';
 import { parseStrictAiJson } from './src/lib/aiSchema.ts';
 import {
+  EXPRESS_JSON_LIMIT_BYTES,
+  MAX_ANALYZE_REQUEST_BODY_BYTES,
+} from './src/lib/uploadLimits.ts';
+import {
   createIpRateLimiter,
   delay,
   extractBearerToken,
+  hashNoteText,
   hashPassword,
+  normalizeNoteText,
   signAssessmentToken,
   signAuthToken,
   verifyAuthToken,
@@ -24,6 +30,7 @@ import {
 import { validateBase64Image } from './src/server/imageValidation.ts';
 import { createPulseStore, type PulseStore } from './src/server/storage.ts';
 import {
+  assessmentContainsSensitiveLeak,
   clearDemoReportsFromList,
   clearReportRecord,
   ensureAdminFromEnv,
@@ -228,7 +235,7 @@ export async function createApp(options: ServerOptions = {}) {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: EXPRESS_JSON_LIMIT_BYTES }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (
@@ -237,7 +244,9 @@ export async function createApp(options: ServerOptions = {}) {
       'type' in err &&
       (err as { type?: string }).type === 'entity.too.large'
     ) {
-      res.status(413).json({ error: 'Payload exceeds size limit.' });
+      res.status(413).json({
+        error: 'Request payload exceeds maximum permitted size limit.',
+      });
       return;
     }
     if (
@@ -889,6 +898,20 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
 
+    let serializedAnalyzeBytes = 0;
+    try {
+      serializedAnalyzeBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+    } catch {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+    if (serializedAnalyzeBytes > MAX_ANALYZE_REQUEST_BODY_BYTES) {
+      res.status(413).json({
+        error: 'Analysis request payload exceeds maximum permitted size limit.',
+      });
+      return;
+    }
+
     const reqBody = body as {
       imageBase64?: unknown;
       mimeType?: unknown;
@@ -913,7 +936,9 @@ export async function createApp(options: ServerOptions = {}) {
       res.status(400).json({ error: 'Note must be text.' });
       return;
     }
-    const note = typeof reqBody.note === 'string' ? reqBody.note.trim().slice(0, 600) : '';
+    // Keep visitor note private: hash it for assessment-token binding, but DO NOT send it to Gemini.
+    const note = normalizeNoteText(reqBody.note);
+    const noteHash = hashNoteText(note);
 
     const validatedImage = validateBase64Image(reqBody.imageBase64, reqBody.mimeType);
     if (!validatedImage.ok) {
@@ -930,7 +955,7 @@ export async function createApp(options: ServerOptions = {}) {
             imageBase64: validatedImage.base64,
             mimeType: validatedImage.mimeType,
             issueType,
-            note,
+            note: '',
             language,
           }),
           analyzeTimeoutMs
@@ -948,7 +973,8 @@ export async function createApp(options: ServerOptions = {}) {
         const targetLanguageName = language === 'ar' ? 'Arabic' : 'English';
         const systemInstruction = [
           'You are an environmental field triage assistant for Mangrove Watch in Al Dhafra, Abu Dhabi, UAE.',
-          'Inspect the submitted coastal photo and optional visitor note.',
+          'Inspect ONLY the submitted coastal photo and selected category to produce a public-safe environmental summary.',
+          'Never include personal information, phone numbers, email addresses, license plates, street addresses, or exact GPS coordinates even if visible in the image.',
           `Write "issue", "summary", and "suggestedAction" strictly in ${targetLanguageName}.`,
           'Keep "summary" to 1-2 clear, practical sentences and "suggestedAction" to 1 concrete, safe next step for visitors or local responders.',
           'Keep "severity" strictly one of "low", "medium", or "high" (always lowercase English enum).',
@@ -957,8 +983,7 @@ export async function createApp(options: ServerOptions = {}) {
 
         const userPrompt = [
           `Selected category: ${issueType}.`,
-          note ? `Visitor note: ${note}` : 'No additional visitor note provided.',
-          `Respond in ${targetLanguageName} with strict JSON only.`,
+          `Respond in ${targetLanguageName} with strict JSON only based solely on the image.`,
         ].join('\n');
 
         const interaction = await withTimeout(
@@ -996,7 +1021,7 @@ export async function createApp(options: ServerOptions = {}) {
                   },
                   summary: {
                     type: 'string',
-                    description: 'Concise 1-2 sentence summary of what appears in the photo and note.',
+                    description: 'Concise 1-2 sentence public-safe summary of what appears in the photo.',
                   },
                   suggestedAction: {
                     type: 'string',
@@ -1022,10 +1047,20 @@ export async function createApp(options: ServerOptions = {}) {
         return;
       }
 
+      // Defense-in-depth: never sign or publish an AI summary that leaks private note content or PII.
+      if (assessmentContainsSensitiveLeak(parsed, note)) {
+        res.status(502).json({
+          error: 'AI response did not pass public safety screening.',
+          assessmentSource: 'fallback',
+        });
+        return;
+      }
+
       const assessmentToken = signAssessmentToken(
         {
           issueType,
           photoHash: validatedImage.sha256,
+          noteHash,
           assessment: parsed,
         },
         assessmentSigningSecret

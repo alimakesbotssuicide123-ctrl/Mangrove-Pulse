@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
+import {
+  MAX_BASE64_IMAGE_CHARS,
+  MAX_IMAGE_DATA_URL_BYTES,
+  MAX_IMAGE_MB_LABEL,
+  MAX_RAW_IMAGE_BYTES,
+} from '../lib/uploadLimits.ts';
 
-export const MAX_IMAGE_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB
+export { MAX_BASE64_IMAGE_CHARS, MAX_IMAGE_DATA_URL_BYTES, MAX_RAW_IMAGE_BYTES };
+export const MAX_IMAGE_BYTES = MAX_RAW_IMAGE_BYTES;
 
 export type AllowedImageMimeType = 'image/jpeg' | 'image/png' | 'image/webp';
 
@@ -73,7 +80,7 @@ export type ImageValidationResult =
 export function validateBase64Image(
   rawBase64: unknown,
   rawMimeType: unknown,
-  maxBytes: number = MAX_IMAGE_BYTES
+  maxRawBytes: number = MAX_RAW_IMAGE_BYTES
 ): ImageValidationResult {
   const mimeType = normalizeImageMimeType(rawMimeType);
   if (!mimeType) {
@@ -93,13 +100,13 @@ export function validateBase64Image(
     return { ok: false, statusCode: 400, error: 'Image data is required.' };
   }
 
-  // Fast pre-check before allocating decode buffer
-  const maxBase64Chars = Math.ceil(maxBytes / 3) * 4 + 4;
+  // Exact base64 character limit matching maxRawBytes (no silent truncation).
+  const maxBase64Chars = Math.ceil(maxRawBytes / 3) * 4;
   if (trimmed.length > maxBase64Chars) {
     return {
       ok: false,
       statusCode: 413,
-      error: 'Image exceeds 1.5 MB limit.',
+      error: `Encoded image exceeds maximum size for a ${MAX_IMAGE_MB_LABEL} image.`,
     };
   }
 
@@ -115,11 +122,11 @@ export function validateBase64Image(
   if (decoded.length === 0) {
     return { ok: false, statusCode: 400, error: 'Image data is empty.' };
   }
-  if (decoded.length > maxBytes) {
+  if (decoded.length > maxRawBytes) {
     return {
       ok: false,
       statusCode: 413,
-      error: 'Image exceeds 1.5 MB limit.',
+      error: `Image exceeds ${MAX_IMAGE_MB_LABEL} decoded size limit.`,
     };
   }
 
@@ -144,8 +151,11 @@ export function validateBase64Image(
 
 export function validateImageDataUrl(
   rawDataUrl: unknown,
-  maxDataUrlBytes: number = MAX_IMAGE_BYTES
-): ImageValidationResult & { ok: true; dataUrl: string } | { ok: false; statusCode: 400 | 413; error: string } {
+  maxRawBytes: number = MAX_RAW_IMAGE_BYTES,
+  maxDataUrlBytes: number = MAX_IMAGE_DATA_URL_BYTES
+):
+  | (ImageValidationResult & { ok: true; dataUrl: string })
+  | { ok: false; statusCode: 400 | 413; error: string } {
   if (typeof rawDataUrl !== 'string') {
     return { ok: false, statusCode: 400, error: 'Photo is required.' };
   }
@@ -157,7 +167,7 @@ export function validateImageDataUrl(
     return {
       ok: false,
       statusCode: 413,
-      error: 'Photo payload exceeds 1.5 MB limit.',
+      error: `Encoded image data URL exceeds maximum size for a ${MAX_IMAGE_MB_LABEL} image.`,
     };
   }
 
@@ -170,7 +180,7 @@ export function validateImageDataUrl(
     };
   }
 
-  const validated = validateBase64Image(match[2], match[1], maxDataUrlBytes);
+  const validated = validateBase64Image(match[2], match[1], maxRawBytes);
   if (!validated.ok) {
     return validated;
   }

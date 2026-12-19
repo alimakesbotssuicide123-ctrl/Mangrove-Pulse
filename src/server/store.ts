@@ -19,10 +19,21 @@ import type {
   StoredUser,
   VerificationStatus,
 } from '../types/report.ts';
-import { hashPassword, verifyAssessmentToken } from './auth.ts';
-import { MAX_IMAGE_BYTES, validateImageDataUrl } from './imageValidation.ts';
+import {
+  MAX_IMAGE_DATA_URL_BYTES,
+  MAX_LOCATION_LABEL_LENGTH,
+  MAX_RAW_IMAGE_BYTES,
+  MAX_REPORT_REQUEST_BODY_BYTES,
+} from '../lib/uploadLimits.ts';
+import {
+  hashNoteText,
+  hashPassword,
+  normalizeNoteText,
+  verifyAssessmentToken,
+} from './auth.ts';
+import { validateImageDataUrl } from './imageValidation.ts';
 
-export const MAX_REPORT_PAYLOAD_BYTES = MAX_IMAGE_BYTES; // 1.5 MB
+export const MAX_REPORT_PAYLOAD_BYTES = MAX_REPORT_REQUEST_BODY_BYTES;
 export const EXPECTED_DEMO_ZONE_COUNT = 6;
 
 const ALLOWED_ISSUE_TYPES = new Set<IssueType>([
@@ -39,8 +50,217 @@ const ALLOWED_VERIFICATIONS = new Set<VerificationStatus>([
   'false_alarm',
 ]);
 
-const RAW_COORDS_LABEL_RE =
-  /^\s*-?\d{1,3}(?:\.\d+)?\s*[,;\s]\s*-?\d{1,3}(?:\.\d+)?\s*$/;
+const EMBEDDED_COORDS_RE =
+  /-?\d{1,3}(?:\.\d+)?\s*[,;\s]\s*-?\d{1,3}(?:\.\d+)?/;
+const DMS_COORDS_RE = /\d{1,3}\s*°\s*\d{1,2}\s*['′]|\b[NS]\s*\d{1,3}\s*°|\b[EW]\s*\d{1,3}\s*°/i;
+const PLUS_CODE_RE = /\b[2-9CFGHJMPQRVWX]{4,8}\+[2-9CFGHJMPQRVWX]{2,3}\b/i;
+const URL_RE = /(?:https?:\/\/|www\.|maps\.app\.goo\.gl|goo\.gl\/maps)/i;
+const EMAIL_RE = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/i;
+const PHONE_DIGIT_RUN_RE = /(?:\+?\d[\d\s\-().]{6,}\d)/;
+const LOCATION_ADDRESS_RE =
+  /\b(?:st|street|road|rd|ave|avenue|blvd|boulevard|lane|ln|way|drive|dr|villa|house|apt|apartment|flat|building|bldg|floor|block|plot|sector|p\.?\s*o\.?\s*box|unit|gate|suite|corridor|alley|highway|hwy)\b|(?:شارع|طريق|فيلا|منزل|شقة|مبنى|بناية|طابق|قطعة|مربع|حوض|ص\.?\s*ب|بوابة|جادة)/i;
+const SUMMARY_ADDRESS_RE =
+  /\b(?:street|road|avenue|boulevard|villa|apartment|flat|building|p\.?\s*o\.?\s*box)\b|\b\d{1,5}\s+[a-z][a-z\s]{1,25}\s+(?:st|rd|ave|blvd|ln|dr|way)\b|(?:شارع|فيلا|شقة|مبنى|بناية|ص\.?\s*ب)/i;
+const CONTAINS_DIGITS_RE = /\d/;
+
+const SAFE_COMMON_TOKENS = new Set<string>([
+  'mangrove',
+  'mangroves',
+  'trees',
+  'water',
+  'plastic',
+  'litter',
+  'debris',
+  'waste',
+  'beach',
+  'shore',
+  'shoreline',
+  'coast',
+  'coastal',
+  'lagoon',
+  'inlet',
+  'island',
+  'roots',
+  'aerial',
+  'sheen',
+  'damaged',
+  'vehicle',
+  'tracks',
+  'healthy',
+  'regrowth',
+  'there',
+  'found',
+  'spotted',
+  'looks',
+  'needs',
+  'please',
+  'check',
+  'large',
+  'small',
+  'heavy',
+  'light',
+  'green',
+  'brown',
+  'black',
+  'white',
+  'under',
+  'along',
+  'across',
+  'around',
+  'through',
+  'where',
+  'which',
+  'about',
+  'could',
+  'would',
+  'should',
+  'their',
+  'these',
+  'those',
+  'still',
+  'clean',
+  'clear',
+  'area',
+  'zone',
+  'site',
+  'mirfa',
+  'dhafra',
+  'القرم',
+  'أشجار',
+  'شاطئ',
+  'نفايات',
+  'بلاستيك',
+  'مياه',
+  'منطقة',
+  'ساحل',
+  'المرفأ',
+  'الظفرة',
+]);
+
+export function sanitizePublicLocationLabel(
+  rawLabel: string,
+  matchedZone?: { name: string }
+): { label: string; redacted: boolean } {
+  const trimmed = rawLabel.trim();
+
+  // Always prefer the canonical monitored zone name publicly when linked to a zone.
+  if (matchedZone?.name) {
+    const labelMatchesZone =
+      trimmed.toLowerCase() === matchedZone.name.toLowerCase();
+    return {
+      label: matchedZone.name,
+      redacted: !labelMatchesZone,
+    };
+  }
+
+  if (!trimmed) {
+    return {
+      label: 'Al Dhafra (approximate area withheld)',
+      redacted: true,
+    };
+  }
+
+  const isSensitive =
+    EMBEDDED_COORDS_RE.test(trimmed) ||
+    DMS_COORDS_RE.test(trimmed) ||
+    PLUS_CODE_RE.test(trimmed) ||
+    URL_RE.test(trimmed) ||
+    EMAIL_RE.test(trimmed) ||
+    LOCATION_ADDRESS_RE.test(trimmed) ||
+    CONTAINS_DIGITS_RE.test(trimmed);
+
+  if (isSensitive) {
+    return {
+      label: 'Al Dhafra (approximate area withheld)',
+      redacted: true,
+    };
+  }
+
+  return {
+    label: trimmed.slice(0, 80),
+    redacted: false,
+  };
+}
+
+export function assessmentContainsSensitiveLeak(
+  assessment: AiAssessment,
+  note: string
+): boolean {
+  const combined = `${assessment.issue}\n${assessment.summary}\n${assessment.suggestedAction}`;
+  const combinedLower = combined.toLowerCase();
+
+  // Block any general PII regardless of note contents.
+  if (
+    EMAIL_RE.test(combined) ||
+    PHONE_DIGIT_RUN_RE.test(combined) ||
+    URL_RE.test(combined) ||
+    DMS_COORDS_RE.test(combined) ||
+    PLUS_CODE_RE.test(combined) ||
+    EMBEDDED_COORDS_RE.test(combined) ||
+    SUMMARY_ADDRESS_RE.test(combined)
+  ) {
+    return true;
+  }
+
+  const trimmedNote = normalizeNoteText(note);
+  if (!trimmedNote) {
+    return false;
+  }
+
+  const noteLower = trimmedNote.toLowerCase();
+  if (noteLower.length >= 4 && combinedLower.includes(noteLower)) {
+    return true;
+  }
+
+  // Catch partial repeats of distinctive tokens or identifiers from the private note.
+  const noteDigits = trimmedNote.replace(/\D/g, '');
+  const combinedDigits = combined.replace(/\D/g, '');
+  if (noteDigits.length >= 5 && combinedDigits.includes(noteDigits)) {
+    return true;
+  }
+
+  const tokens = noteLower
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((tok) => tok.length >= 5 && !SAFE_COMMON_TOKENS.has(tok));
+
+  for (const tok of tokens) {
+    if (combinedLower.includes(tok)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function sanitizePublicAssessment(
+  assessment: AiAssessment,
+  note: string,
+  issueType: IssueType,
+  language: Language = 'en'
+): { assessment: AiAssessment; redacted: boolean } {
+  const cleanedSummary = note
+    ? assessment.summary
+        .replace(/\s*(?:Reporter note|ملاحظة المُبلّغ):\s*[\s\S]*$/u, '')
+        .trim()
+    : assessment.summary;
+
+  const candidate: AiAssessment = {
+    ...assessment,
+    summary: cleanedSummary || assessment.summary,
+  };
+
+  if (assessmentContainsSensitiveLeak(candidate, note)) {
+    return {
+      assessment: buildFallbackAssessment(issueType, '', language),
+      redacted: true,
+    };
+  }
+
+  return {
+    assessment: candidate,
+    redacted: false,
+  };
+}
 
 export class ZoneDataError extends Error {
   constructor(message: string) {
@@ -254,22 +474,25 @@ export function toPublicReport(report: MangroveReport): MangroveReport {
   const hasCoordinates =
     typeof normalized.location.lat === 'number' &&
     typeof normalized.location.lng === 'number';
-  const rawLabel = normalized.location.label.trim();
-  const labelLooksLikeCoords = RAW_COORDS_LABEL_RE.test(rawLabel);
+
+  const sanitizedLoc = sanitizePublicLocationLabel(
+    normalized.location.label,
+    matchedZone
+  );
 
   const publicLocation: ReportLocation = {
-    label: labelLooksLikeCoords
-      ? matchedZone?.name ?? 'Al Dhafra (approximate area withheld)'
-      : rawLabel || matchedZone?.name || 'Al Dhafra',
+    label: sanitizedLoc.label,
   };
 
-  // Strip any appended visitor note from fallback summary if present in legacy records
-  let safeSummary = normalized.assessment.summary;
-  if (normalized.note) {
-    safeSummary = safeSummary
-      .replace(/\s*(?:Reporter note|ملاحظة المُبلّغ):\s*[\s\S]*$/u, '')
-      .trim();
-  }
+  const sanitizedAssessment = sanitizePublicAssessment(
+    normalized.assessment,
+    normalized.note,
+    normalized.issueType,
+    'en'
+  );
+  const effectiveSource: AssessmentSource = sanitizedAssessment.redacted
+    ? 'fallback'
+    : normalized.assessmentSource ?? (normalized.usedFallback ? 'fallback' : 'gemini');
 
   return {
     id: normalized.id,
@@ -279,7 +502,7 @@ export function toPublicReport(report: MangroveReport): MangroveReport {
     note: '',
     noteRedacted: Boolean(normalized.note),
     location: publicLocation,
-    coordinatesRedacted: hasCoordinates || labelLooksLikeCoords,
+    coordinatesRedacted: hasCoordinates || sanitizedLoc.redacted,
     zoneId: normalized.zoneId ?? null,
     verificationStatus: normalized.verificationStatus ?? 'unverified',
     verifiedBy: null,
@@ -292,12 +515,9 @@ export function toPublicReport(report: MangroveReport): MangroveReport {
     clearNote: null,
     isSample: Boolean(normalized.isSample),
     createdAt: normalized.createdAt,
-    assessment: {
-      ...normalized.assessment,
-      summary: safeSummary || normalized.assessment.summary,
-    },
-    assessmentSource: normalized.assessmentSource,
-    usedFallback: normalized.usedFallback,
+    assessment: sanitizedAssessment.assessment,
+    assessmentSource: effectiveSource,
+    usedFallback: effectiveSource === 'fallback',
   };
 }
 
@@ -476,7 +696,7 @@ export function validateAndBuildNewReport(
     return { ok: false, statusCode: 400, error: 'Invalid report payload.' };
   }
   if (serializedBytes > maxPayloadBytes) {
-    return { ok: false, statusCode: 413, error: 'Report payload exceeds 1.5 MB limit.' };
+    return { ok: false, statusCode: 413, error: 'Report request payload exceeds maximum size limit.' };
   }
 
   const body = rawBody as Record<string, unknown>;
@@ -485,7 +705,11 @@ export function validateAndBuildNewReport(
     return { ok: false, statusCode: 400, error: 'Invalid issue type.' };
   }
 
-  const validatedImage = validateImageDataUrl(body.photoDataUrl, maxPayloadBytes);
+  const validatedImage = validateImageDataUrl(
+    body.photoDataUrl,
+    MAX_RAW_IMAGE_BYTES,
+    MAX_IMAGE_DATA_URL_BYTES
+  );
   if (!validatedImage.ok) {
     return {
       ok: false,
@@ -497,7 +721,8 @@ export function validateAndBuildNewReport(
   if (body.note !== undefined && typeof body.note !== 'string') {
     return { ok: false, statusCode: 400, error: 'Note must be text.' };
   }
-  const note = typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '';
+  const note = normalizeNoteText(body.note);
+  const noteHash = hashNoteText(note);
 
   const language: Language =
     body.language === 'ar' ? 'ar' : body.language === 'en' || body.language === undefined ? 'en' : 'en';
@@ -513,7 +738,10 @@ export function validateAndBuildNewReport(
   if (locObj.label !== undefined && typeof locObj.label !== 'string') {
     return { ok: false, statusCode: 400, error: 'Location label must be text.' };
   }
-  const label = typeof locObj.label === 'string' ? locObj.label.trim().slice(0, 200) : '';
+  const label =
+    typeof locObj.label === 'string'
+      ? locObj.label.trim().slice(0, MAX_LOCATION_LABEL_LENGTH)
+      : '';
 
   const latProvided = locObj.lat !== undefined && locObj.lat !== null;
   const lngProvided = locObj.lng !== undefined && locObj.lng !== null;
@@ -554,7 +782,7 @@ export function validateAndBuildNewReport(
   };
 
   // Never trust client-supplied assessment, severity, or usedFallback fields.
-  // Only accept an AI assessment cryptographically signed by this server for this exact issueType and photo bytes.
+  // Only accept an AI assessment cryptographically signed by this server for this exact issueType, photo hash, and note hash.
   let assessment: AiAssessment;
   let assessmentSource: AssessmentSource;
 
@@ -565,12 +793,13 @@ export function validateAndBuildNewReport(
         {
           issueType: issueType as IssueType,
           photoHash: validatedImage.sha256,
+          noteHash,
         },
         nowMs
       )
     : null;
 
-  if (verifiedAi) {
+  if (verifiedAi && !assessmentContainsSensitiveLeak(verifiedAi, note)) {
     assessment = verifiedAi;
     assessmentSource = 'gemini';
   } else {

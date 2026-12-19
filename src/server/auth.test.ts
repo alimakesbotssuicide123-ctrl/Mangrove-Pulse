@@ -4,6 +4,7 @@ import {
   ASSESSMENT_TOKEN_TTL_MS,
   TOKEN_TTL_MS,
   createIpRateLimiter,
+  hashNoteText,
   hashPassword,
   signAssessmentToken,
   signAuthToken,
@@ -73,9 +74,11 @@ test('signAuthToken and verifyAuthToken enforce HMAC signature, tokenVersion, an
   assert.equal(verifyAuthToken(token, secret, now - 120_000), null);
 });
 
-test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash, domain, and expiry', () => {
+test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash, noteHash, domain, and expiry', () => {
   const secret = 'assessment-signing-secret-abc';
   const now = Date.parse('2026-12-15T10:00:00.000Z');
+  const noteHash = hashNoteText('Plastic near boardwalk');
+  const alteredNoteHash = hashNoteText('Different note text');
   const assessment = {
     issue: 'Plastic debris',
     severity: 'medium' as const,
@@ -84,7 +87,7 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
   };
 
   const token = signAssessmentToken(
-    { issueType: 'litter', photoHash: 'sha256-photo-a', assessment },
+    { issueType: 'litter', photoHash: 'sha256-photo-a', noteHash, assessment },
     secret,
     now
   );
@@ -93,7 +96,7 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
   const verified = verifyAssessmentToken(
     token,
     secret,
-    { issueType: 'litter', photoHash: 'sha256-photo-a' },
+    { issueType: 'litter', photoHash: 'sha256-photo-a', noteHash },
     now + 10_000
   );
   assert.deepEqual(verified, assessment);
@@ -103,7 +106,18 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
     verifyAssessmentToken(
       token,
       secret,
-      { issueType: 'litter', photoHash: 'sha256-photo-b' },
+      { issueType: 'litter', photoHash: 'sha256-photo-b', noteHash },
+      now + 10_000
+    ),
+    null
+  );
+
+  // Modified note hash rejected
+  assert.equal(
+    verifyAssessmentToken(
+      token,
+      secret,
+      { issueType: 'litter', photoHash: 'sha256-photo-a', noteHash: alteredNoteHash },
       now + 10_000
     ),
     null
@@ -114,7 +128,7 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
     verifyAssessmentToken(
       token,
       secret,
-      { issueType: 'oil_sheen', photoHash: 'sha256-photo-a' },
+      { issueType: 'oil_sheen', photoHash: 'sha256-photo-a', noteHash },
       now + 10_000
     ),
     null
@@ -125,7 +139,7 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
     verifyAssessmentToken(
       token,
       secret,
-      { issueType: 'litter', photoHash: 'sha256-photo-a' },
+      { issueType: 'litter', photoHash: 'sha256-photo-a', noteHash },
       now + ASSESSMENT_TOKEN_TTL_MS + 1
     ),
     null
@@ -141,7 +155,7 @@ test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash
     verifyAssessmentToken(
       authToken,
       secret,
-      { issueType: 'litter', photoHash: 'sha256-photo-a' },
+      { issueType: 'litter', photoHash: 'sha256-photo-a', noteHash },
       now + 1000
     ),
     null

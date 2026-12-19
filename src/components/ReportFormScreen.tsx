@@ -10,7 +10,7 @@ import {
   Trash2,
   Trees,
 } from 'lucide-react';
-import { compressImageFile } from '../lib/imageUtils.ts';
+import { compressImageFile, ImageTooLargeError } from '../lib/imageUtils.ts';
 import { validateReportInput } from '../lib/reportUtils.ts';
 import type { Translations } from '../lib/i18n.ts';
 import type { IssueType, ReportLocation } from '../types/report.ts';
@@ -67,8 +67,12 @@ export function ReportFormScreen({
       setPhotoDataUrl(processed.dataUrl);
       setImageBase64(processed.base64);
       setMimeType(processed.mimeType);
-    } catch {
-      setFormErrors([t.reportForm.errorImageRead]);
+    } catch (err) {
+      setFormErrors([
+        err instanceof ImageTooLargeError
+          ? t.reportForm.errorImageTooLarge
+          : t.reportForm.errorImageRead,
+      ]);
     }
   }
 

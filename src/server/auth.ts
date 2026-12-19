@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { MAX_NOTE_LENGTH } from '../lib/uploadLimits.ts';
 import type { AiAssessment, IssueType, Severity, UserRole } from '../types/report.ts';
 
 export const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
@@ -17,9 +18,20 @@ export interface AuthTokenPayload {
 export interface SignedAssessmentPayload {
   issueType: IssueType;
   photoHash: string;
+  noteHash: string;
   assessment: AiAssessment;
   iat: number;
   exp: number;
+}
+
+export function normalizeNoteText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, MAX_NOTE_LENGTH);
+}
+
+export function hashNoteText(raw: unknown): string {
+  const normalized = normalizeNoteText(raw);
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
 }
 
 const VALID_ISSUE_TYPES = new Set<IssueType>([
@@ -182,6 +194,7 @@ export function signAssessmentToken(
   input: {
     issueType: IssueType;
     photoHash: string;
+    noteHash: string;
     assessment: AiAssessment;
   },
   secret: string,
@@ -191,6 +204,7 @@ export function signAssessmentToken(
   const payload: SignedAssessmentPayload = {
     issueType: input.issueType,
     photoHash: input.photoHash,
+    noteHash: input.noteHash,
     assessment: input.assessment,
     iat: nowMs,
     exp: nowMs + Math.min(Math.max(1, ttlMs), ASSESSMENT_TOKEN_TTL_MS),
@@ -203,7 +217,7 @@ export function signAssessmentToken(
 export function verifyAssessmentToken(
   token: unknown,
   secret: string,
-  expected: { issueType: IssueType; photoHash: string },
+  expected: { issueType: IssueType; photoHash: string; noteHash: string },
   nowMs: number = Date.now()
 ): AiAssessment | null {
   if (typeof token !== 'string' || !token || !secret) {
@@ -229,6 +243,8 @@ export function verifyAssessmentToken(
       !VALID_ISSUE_TYPES.has(parsed.issueType as IssueType) ||
       typeof parsed.photoHash !== 'string' ||
       !parsed.photoHash ||
+      typeof parsed.noteHash !== 'string' ||
+      !parsed.noteHash ||
       typeof parsed.iat !== 'number' ||
       typeof parsed.exp !== 'number' ||
       parsed.exp <= nowMs ||
@@ -238,7 +254,11 @@ export function verifyAssessmentToken(
       return null;
     }
 
-    if (parsed.issueType !== expected.issueType || parsed.photoHash !== expected.photoHash) {
+    if (
+      parsed.issueType !== expected.issueType ||
+      parsed.photoHash !== expected.photoHash ||
+      parsed.noteHash !== expected.noteHash
+    ) {
       return null;
     }
 

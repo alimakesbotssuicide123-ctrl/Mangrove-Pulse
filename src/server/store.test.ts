@@ -6,7 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../../server.ts';
-import { signAssessmentToken, signAuthToken, TOKEN_TTL_MS } from './auth.ts';
+import {
+  EXPRESS_JSON_LIMIT_BYTES,
+  MAX_IMAGE_DATA_URL_BYTES,
+  MAX_RAW_IMAGE_BYTES,
+} from '../lib/uploadLimits.ts';
+import { hashNoteText, signAssessmentToken, signAuthToken, TOKEN_TTL_MS } from './auth.ts';
 import { validateBase64Image, validateImageDataUrl } from './imageValidation.ts';
 import { JsonFileStore } from './storage.ts';
 import {
@@ -15,6 +20,7 @@ import {
   loadReportsFile,
   loadZonesFile,
   reopenReportRecord,
+  sanitizePublicLocationLabel,
   sanitizeUser,
   saveReportsFile,
   toggleReportResponder,
@@ -159,7 +165,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
     assert.equal(forged.report.zoneId, 'mirfa-lagoon');
   }
 
-  // Valid signed assessment token bound to the photo & issueType IS accepted
+  // Valid signed assessment token bound to the photo, issueType, and noteHash IS accepted
   const geminiAssessment = {
     issue: 'Plastic Waste Near Roots',
     severity: 'high' as const,
@@ -170,6 +176,7 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
     {
       issueType: 'litter',
       photoHash: VALID_JPEG_SHA256,
+      noteHash: hashNoteText('Near boardwalk'),
       assessment: geminiAssessment,
     },
     assessmentSecret
@@ -193,12 +200,29 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
     assert.equal(signedOk.report.assessment.issue, 'Plastic Waste Near Roots');
   }
 
+  // Changing the note invalidates the signed assessment token and falls back safely
+  const modifiedNote = validateAndBuildNewReport(
+    {
+      issueType: 'litter',
+      photoDataUrl: VALID_JPEG_DATA_URL,
+      note: 'Near boardwalk - EDITED',
+      location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      assessmentToken: validToken,
+    },
+    { assessmentSigningSecret: assessmentSecret }
+  );
+  assert.equal(modifiedNote.ok, true);
+  if (modifiedNote.ok) {
+    assert.equal(modifiedNote.report.assessmentSource, 'fallback');
+    assert.equal(modifiedNote.report.usedFallback, true);
+  }
+
   // Swapping photo invalidates the signed assessment token and falls back safely
   const tamperedPhoto = validateAndBuildNewReport(
     {
       issueType: 'litter',
       photoDataUrl: VALID_PNG_DATA_URL,
-      note: '',
+      note: 'Near boardwalk',
       location: { label: 'Mirfa Lagoon' },
       assessmentToken: validToken,
     },
@@ -220,10 +244,10 @@ test('validateAndBuildNewReport ignores forged client assessments, enforces sign
   assert.equal(halfCoords.ok, false);
   if (!halfCoords.ok) assert.equal(halfCoords.statusCode, 400);
 
-  // Oversized payload rejected with 413
+  // Oversized encoded data URL (> MAX_IMAGE_DATA_URL_BYTES) rejected with 413
   const tooLarge = validateAndBuildNewReport({
     issueType: 'litter',
-    photoDataUrl: `data:image/jpeg;base64,${'A'.repeat(1_600_000)}`,
+    photoDataUrl: `data:image/jpeg;base64,${'A'.repeat(MAX_IMAGE_DATA_URL_BYTES + 100)}`,
     note: '',
     location: { label: 'Mirfa Lagoon' },
   });
@@ -1173,4 +1197,257 @@ test('saveReportsFile and loadReportsFile round-trip on disk', () => {
     assert.equal(loaded[0].status, 'open');
   }
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('near-max raw image (~1.5 MB decoded / ~2.0 MB base64) passes BOTH /api/analyze-report and /api/reports; oversized data URL and JSON body fail with 413', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-nearmax-'));
+  const { app } = await createApp({
+    dataDir: tmpDir,
+    skipVite: true,
+    env: {
+      TOKEN_SECRET: 'nearmax-secret-token',
+    },
+    geminiAnalyzeOverride: async () => ({
+      issue: 'Coastal Plastic Debris',
+      severity: 'medium',
+      summary: 'Visible plastic debris near the tidal edge.',
+      suggestedAction: 'Coordinate safe manual removal.',
+    }),
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    // Construct a valid JPEG buffer close to MAX_RAW_IMAGE_BYTES (1,572,864 bytes -> ~2,097,152 base64 chars!)
+    const nearMaxBuf = Buffer.alloc(MAX_RAW_IMAGE_BYTES - 128, 0x41);
+    VALID_JPEG_BYTES.copy(nearMaxBuf, 0);
+    nearMaxBuf[nearMaxBuf.length - 2] = 0xff;
+    nearMaxBuf[nearMaxBuf.length - 1] = 0xd9;
+    const nearMaxBase64 = nearMaxBuf.toString('base64');
+    const nearMaxDataUrl = `data:image/jpeg;base64,${nearMaxBase64}`;
+    assert.ok(nearMaxBuf.length > 1_500_000);
+    assert.ok(nearMaxDataUrl.length > 2_000_000);
+    assert.ok(nearMaxDataUrl.length <= MAX_IMAGE_DATA_URL_BYTES);
+
+    const analyzeRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: nearMaxBase64,
+        note: 'Large phone photo near shore',
+        language: 'en',
+      }),
+    });
+    assert.equal(analyzeRes.status, 200);
+    const analyzed = (await analyzeRes.json()) as {
+      assessmentSource: string;
+      assessmentToken: string;
+    };
+    assert.equal(analyzed.assessmentSource, 'gemini');
+    assert.ok(analyzed.assessmentToken);
+
+    // Same near-max image MUST succeed when submitted to /api/reports with the exact same note!
+    const reportRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        photoDataUrl: nearMaxDataUrl,
+        note: 'Large phone photo near shore',
+        location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+        language: 'en',
+        assessmentToken: analyzed.assessmentToken,
+      }),
+    });
+    assert.equal(reportRes.status, 201);
+    const saved = (await reportRes.json()) as {
+      report: { assessmentSource: string; usedFallback: boolean };
+    };
+    assert.equal(saved.report.assessmentSource, 'gemini');
+    assert.equal(saved.report.usedFallback, false);
+
+    // Modifying note after analysis rejects the token and falls back safely
+    const alteredNoteRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        photoDataUrl: nearMaxDataUrl,
+        note: 'Modified note after analysis',
+        location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+        language: 'en',
+        assessmentToken: analyzed.assessmentToken,
+      }),
+    });
+    assert.equal(alteredNoteRes.status, 201);
+    const alteredSaved = (await alteredNoteRes.json()) as {
+      report: { assessmentSource: string; usedFallback: boolean };
+    };
+    assert.equal(alteredSaved.report.assessmentSource, 'fallback');
+    assert.equal(alteredSaved.report.usedFallback, true);
+
+    // Oversized JSON payload beyond EXPRESS_JSON_LIMIT_BYTES returns 413
+    const hugeJsonRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        photoDataUrl: VALID_JPEG_DATA_URL,
+        note: 'x'.repeat(EXPRESS_JSON_LIMIT_BYTES + 2048),
+        location: { label: 'Mirfa Lagoon' },
+      }),
+    });
+    assert.equal(hugeJsonRes.status, 413);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('sanitizePublicLocationLabel and toPublicReport redact manual street addresses, DMS/embedded coords, and Plus Codes while preserving staff access', () => {
+  assert.deepEqual(
+    sanitizePublicLocationLabel('Villa 14, Al Corniche Street, Apt 4B'),
+    { label: 'Al Dhafra (approximate area withheld)', redacted: true }
+  );
+  assert.deepEqual(
+    sanitizePublicLocationLabel('فيلا 12، شارع الكورنيش'),
+    { label: 'Al Dhafra (approximate area withheld)', redacted: true }
+  );
+  assert.deepEqual(
+    sanitizePublicLocationLabel('Shoreline near 24.104, 53.486'),
+    { label: 'Al Dhafra (approximate area withheld)', redacted: true }
+  );
+  assert.deepEqual(
+    sanitizePublicLocationLabel('24°06\'14"N 53°29\'10"E'),
+    { label: 'Al Dhafra (approximate area withheld)', redacted: true }
+  );
+  assert.deepEqual(
+    sanitizePublicLocationLabel('7H234F+XX Abu Dhabi'),
+    { label: 'Al Dhafra (approximate area withheld)', redacted: true }
+  );
+  assert.deepEqual(
+    sanitizePublicLocationLabel('Villa 9, Mangrove Road', { name: 'Al Mirfa Mangrove Lagoon' }),
+    { label: 'Al Mirfa Mangrove Lagoon', redacted: true }
+  );
+
+  // Full report with manual street address outside zones -> redacted publicly, intact on original staff record
+  const built = validateAndBuildNewReport({
+    issueType: 'litter',
+    photoDataUrl: VALID_JPEG_DATA_URL,
+    note: 'Private gate code 88421',
+    location: { label: 'Villa 14, Corniche Street, Gate 3' },
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+  assert.equal(built.report.location.label, 'Villa 14, Corniche Street, Gate 3');
+
+  const pub = toPublicReport(built.report);
+  assert.equal(pub.location.label, 'Al Dhafra (approximate area withheld)');
+  assert.equal(pub.coordinatesRedacted, true);
+  assert.equal(pub.note, '');
+  assert.equal(pub.noteRedacted, true);
+});
+
+test('POST /api/analyze-report never sends private visitor note to AI and rejects summaries leaking note content or PII', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-noteleak-'));
+  let receivedNote = 'UNSET';
+  let simulateLeak = false;
+
+  const { app } = await createApp({
+    dataDir: tmpDir,
+    skipVite: true,
+    env: {
+      TOKEN_SECRET: 'noteleak-secret-token',
+    },
+    geminiAnalyzeOverride: async (input) => {
+      receivedNote = input.note;
+      if (simulateLeak) {
+        return {
+          issue: 'Litter',
+          severity: 'medium',
+          summary: 'Bags near roots. Contact Khalid at 050-555-0199 or khalid@example.com.',
+          suggestedAction: 'Clear carefully.',
+        };
+      }
+      return {
+        issue: 'Coastal Litter',
+        severity: 'medium',
+        summary: 'Plastic bags visible along the shoreline. Avoid blocking tidal channels.',
+        suggestedAction: 'Move litter away safely at low tide.',
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    // 1. Safe summary mentioning "blocking" / "away" passes, and override received empty note (not private visitor text)
+    const safeRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        note: 'Khalid private phone 050-555-0199',
+        language: 'en',
+      }),
+    });
+    assert.equal(safeRes.status, 200);
+    assert.equal(receivedNote, '');
+
+    // 2. AI summary repeating private note/PII is rejected cleanly and NEVER signed as Gemini
+    simulateLeak = true;
+    const leakRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        note: 'Khalid private phone 050-555-0199',
+        language: 'en',
+      }),
+    });
+    assert.equal(leakRes.status, 502);
+    const leakBody = (await leakRes.json()) as { assessmentSource: string; assessmentToken?: string };
+    assert.equal(leakBody.assessmentSource, 'fallback');
+    assert.equal(leakBody.assessmentToken, undefined);
+
+    // 3. Defense-in-depth: legacy stored report whose summary leaks the private note is sanitized on toPublicReport
+    const legacyBuilt = validateAndBuildNewReport({
+      issueType: 'litter',
+      photoDataUrl: VALID_JPEG_DATA_URL,
+      note: 'Call Mariam at 055-222-3333',
+      location: { label: 'Mirfa Lagoon' },
+    });
+    assert.equal(legacyBuilt.ok, true);
+    if (legacyBuilt.ok) {
+      const legacyLeaking = {
+        ...legacyBuilt.report,
+        assessmentSource: 'gemini' as const,
+        usedFallback: false,
+        assessment: {
+          ...legacyBuilt.report.assessment,
+          summary: 'Plastic spotted. Call Mariam at 055-222-3333 near Villa 7.',
+        },
+      };
+      const pub = toPublicReport(legacyLeaking);
+      assert.equal(pub.assessmentSource, 'fallback');
+      assert.equal(pub.usedFallback, true);
+      assert.equal(pub.assessment.summary.includes('055-222-3333'), false);
+      assert.equal(pub.assessment.summary.includes('Mariam'), false);
+    }
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
