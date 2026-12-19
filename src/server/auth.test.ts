@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ASSESSMENT_TOKEN_TTL_MS,
   TOKEN_TTL_MS,
   createIpRateLimiter,
   hashPassword,
+  signAssessmentToken,
   signAuthToken,
+  verifyAssessmentToken,
   verifyAuthToken,
   verifyPassword,
 } from './auth.ts';
@@ -16,13 +19,14 @@ test('hashPassword and verifyPassword use unique salts and verify accurately', a
 
   assert.equal(await verifyPassword('coastal-secret-99', salt, hash), true);
   assert.equal(await verifyPassword('wrong-password', salt, hash), false);
+  assert.equal(await verifyPassword('', salt, hash), false);
 });
 
-test('signAuthToken and verifyAuthToken enforce HMAC signature and 12h expiry', () => {
+test('signAuthToken and verifyAuthToken enforce HMAC signature, tokenVersion, and 12h max expiry', () => {
   const secret = 'test-signing-secret-123';
   const now = Date.parse('2026-12-15T10:00:00.000Z');
   const token = signAuthToken(
-    { id: 'staff-1', username: 'ranger', role: 'staff' },
+    { id: 'staff-1', username: 'ranger', role: 'staff', tokenVersion: 3 },
     secret,
     now
   );
@@ -31,10 +35,11 @@ test('signAuthToken and verifyAuthToken enforce HMAC signature and 12h expiry', 
   assert.ok(valid);
   assert.equal(valid.sub, 'staff-1');
   assert.equal(valid.role, 'staff');
+  assert.equal(valid.tv, 3);
   assert.ok(valid.sid.length > 0);
 
   const secondToken = signAuthToken(
-    { id: 'staff-1', username: 'ranger', role: 'staff' },
+    { id: 'staff-1', username: 'ranger', role: 'staff', tokenVersion: 3 },
     secret,
     now
   );
@@ -51,10 +56,100 @@ test('signAuthToken and verifyAuthToken enforce HMAC signature and 12h expiry', 
 
   // Expired after 12h rejected
   assert.equal(verifyAuthToken(token, secret, now + TOKEN_TTL_MS + 1), null);
+
+  // Requesting TTL above 12h is clamped to TOKEN_TTL_MS
+  const clamped = signAuthToken(
+    { id: 'staff-1', username: 'ranger', role: 'staff' },
+    secret,
+    now,
+    TOKEN_TTL_MS * 10
+  );
+  const clampedPayload = verifyAuthToken(clamped, secret, now + 1000);
+  assert.ok(clampedPayload);
+  assert.equal(clampedPayload.exp - clampedPayload.iat, TOKEN_TTL_MS);
+  assert.equal(verifyAuthToken(clamped, secret, now + TOKEN_TTL_MS + 1), null);
+
+  // Future iat rejected
+  assert.equal(verifyAuthToken(token, secret, now - 120_000), null);
 });
 
-test('createIpRateLimiter enforces 5 requests per IP per 10 minutes', () => {
-  const limiter = createIpRateLimiter(5, 10 * 60 * 1000);
+test('signAssessmentToken and verifyAssessmentToken bind to issueType, photoHash, domain, and expiry', () => {
+  const secret = 'assessment-signing-secret-abc';
+  const now = Date.parse('2026-12-15T10:00:00.000Z');
+  const assessment = {
+    issue: 'Plastic debris',
+    severity: 'medium' as const,
+    summary: 'Plastic bottles scattered near roots.',
+    suggestedAction: 'Document and remove safely.',
+  };
+
+  const token = signAssessmentToken(
+    { issueType: 'litter', photoHash: 'sha256-photo-a', assessment },
+    secret,
+    now
+  );
+
+  // Valid round-trip
+  const verified = verifyAssessmentToken(
+    token,
+    secret,
+    { issueType: 'litter', photoHash: 'sha256-photo-a' },
+    now + 10_000
+  );
+  assert.deepEqual(verified, assessment);
+
+  // Wrong photo hash rejected
+  assert.equal(
+    verifyAssessmentToken(
+      token,
+      secret,
+      { issueType: 'litter', photoHash: 'sha256-photo-b' },
+      now + 10_000
+    ),
+    null
+  );
+
+  // Wrong issueType rejected
+  assert.equal(
+    verifyAssessmentToken(
+      token,
+      secret,
+      { issueType: 'oil_sheen', photoHash: 'sha256-photo-a' },
+      now + 10_000
+    ),
+    null
+  );
+
+  // Expired token rejected
+  assert.equal(
+    verifyAssessmentToken(
+      token,
+      secret,
+      { issueType: 'litter', photoHash: 'sha256-photo-a' },
+      now + ASSESSMENT_TOKEN_TTL_MS + 1
+    ),
+    null
+  );
+
+  // Auth token cannot be accepted as assessment token (domain separation)
+  const authToken = signAuthToken(
+    { id: 'staff-1', username: 'ranger', role: 'staff' },
+    secret,
+    now
+  );
+  assert.equal(
+    verifyAssessmentToken(
+      authToken,
+      secret,
+      { issueType: 'litter', photoHash: 'sha256-photo-a' },
+      now + 1000
+    ),
+    null
+  );
+});
+
+test('createIpRateLimiter enforces limits per IP and prunes old keys when bounded', () => {
+  const limiter = createIpRateLimiter(5, 10 * 60 * 1000, 3);
   const t0 = 1_700_000_000_000;
 
   for (let i = 0; i < 5; i += 1) {
@@ -69,6 +164,10 @@ test('createIpRateLimiter enforces 5 requests per IP per 10 minutes', () => {
 
   // Different IP is still allowed
   assert.equal(limiter.checkAndRecord('5.6.7.8', t0 + 10_000).allowed, true);
+
+  // Adding more distinct keys than maxTrackedKeys does not throw
+  assert.equal(limiter.checkAndRecord('9.9.9.1', t0 + 10_000).allowed, true);
+  assert.equal(limiter.checkAndRecord('9.9.9.2', t0 + 10_000).allowed, true);
 
   // After 10 minutes + 1ms, window resets
   assert.equal(limiter.checkAndRecord('1.2.3.4', t0 + 10 * 60 * 1000 + 1).allowed, true);

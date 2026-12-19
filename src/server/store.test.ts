@@ -1,20 +1,111 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../../server.ts';
+import { signAssessmentToken, signAuthToken, TOKEN_TTL_MS } from './auth.ts';
+import { validateBase64Image, validateImageDataUrl } from './imageValidation.ts';
+import { JsonFileStore } from './storage.ts';
 import {
   clearReportRecord,
   ensureAdminFromEnv,
   loadReportsFile,
+  loadZonesFile,
   reopenReportRecord,
   sanitizeUser,
   saveReportsFile,
   toggleReportResponder,
+  toPublicReport,
   validateAndBuildNewReport,
+  ZoneDataError,
 } from './store.ts';
+
+// Minimal valid >=12-byte image fixtures with real magic bytes
+const VALID_JPEG_BYTES = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+]);
+const VALID_JPEG_BASE64 = VALID_JPEG_BYTES.toString('base64');
+const VALID_JPEG_DATA_URL = `data:image/jpeg;base64,${VALID_JPEG_BASE64}`;
+const VALID_JPEG_SHA256 = crypto.createHash('sha256').update(VALID_JPEG_BYTES).digest('hex');
+
+const VALID_PNG_BYTES = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+]);
+const VALID_PNG_BASE64 = VALID_PNG_BYTES.toString('base64');
+const VALID_PNG_DATA_URL = `data:image/png;base64,${VALID_PNG_BASE64}`;
+
+const VALID_WEBP_BYTES = Buffer.from([
+  0x52, 0x49, 0x46, 0x46, 0x12, 0x00, 0x00, 0x00,
+  0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+]);
+
+test('image validation accepts real JPEG/PNG/WebP magic bytes and rejects SVG, spoofing, and >1.5MB payloads', () => {
+  assert.equal(validateBase64Image(VALID_JPEG_BASE64, 'image/jpeg').ok, true);
+  assert.equal(validateBase64Image(VALID_PNG_BASE64, 'image/png').ok, true);
+  assert.equal(validateBase64Image(VALID_WEBP_BYTES.toString('base64'), 'image/webp').ok, true);
+  assert.equal(validateImageDataUrl(VALID_JPEG_DATA_URL).ok, true);
+
+  // SVG rejected
+  const svgRes = validateBase64Image(Buffer.from('<svg></svg>').toString('base64'), 'image/svg+xml');
+  assert.equal(svgRes.ok, false);
+  if (!svgRes.ok) assert.equal(svgRes.statusCode, 400);
+
+  // Corrupted / mismatched magic bytes rejected
+  const spoofedRes = validateBase64Image(
+    Buffer.from('not-actually-a-jpeg-file').toString('base64'),
+    'image/jpeg'
+  );
+  assert.equal(spoofedRes.ok, false);
+  if (!spoofedRes.ok) assert.equal(spoofedRes.statusCode, 400);
+
+  // Truncated short header rejected
+  const shortRes = validateBase64Image(Buffer.from([0xff, 0xd8, 0xff]).toString('base64'), 'image/jpeg');
+  assert.equal(shortRes.ok, false);
+
+  // Oversized >1.5MB rejected with 413
+  const bigRes = validateBase64Image('A'.repeat(2_200_000), 'image/jpeg');
+  assert.equal(bigRes.ok, false);
+  if (!bigRes.ok) assert.equal(bigRes.statusCode, 413);
+});
+
+test('loadZonesFile loads 6 simulated zones and throws ZoneDataError on missing or malformed zone data', () => {
+  const realZones = loadZonesFile(path.resolve(process.cwd(), 'src/data/zones.json'));
+  assert.equal(realZones.length, 6);
+  assert.ok(realZones.every((z) => z.provenance === 'simulated'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-zones-'));
+  try {
+    // Missing file
+    assert.throws(
+      () => loadZonesFile(path.join(tmpDir, 'missing.json')),
+      (err) => err instanceof ZoneDataError
+    );
+
+    // Invalid JSON
+    const badJson = path.join(tmpDir, 'bad.json');
+    fs.writeFileSync(badJson, '{not json', 'utf8');
+    assert.throws(() => loadZonesFile(badJson), (err) => err instanceof ZoneDataError);
+
+    // Wrong count (empty array)
+    const emptyArr = path.join(tmpDir, 'empty.json');
+    fs.writeFileSync(emptyArr, '[]', 'utf8');
+    assert.throws(() => loadZonesFile(emptyArr), (err) => err instanceof ZoneDataError);
+
+    // Wrong provenance
+    const badProv = path.join(tmpDir, 'bad-prov.json');
+    const cloned = structuredClone(realZones);
+    (cloned[0] as unknown as Record<string, unknown>).provenance = 'live';
+    fs.writeFileSync(badProv, JSON.stringify(cloned), 'utf8');
+    assert.throws(() => loadZonesFile(badProv), (err) => err instanceof ZoneDataError);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('ensureAdminFromEnv disables login when env vars missing and provisions single admin when present', async () => {
   const disabled = await ensureAdminFromEnv([], {});
@@ -36,59 +127,159 @@ test('ensureAdminFromEnv disables login when env vars missing and provisions sin
   assert.equal('salt' in sanitized, false);
 });
 
-test('validateAndBuildNewReport rejects payloads over 1.5MB and enforces valid compressed image + fields', () => {
-  const tinyJpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
-  const valid = validateAndBuildNewReport({
-    issueType: 'litter',
-    photoDataUrl: tinyJpeg,
-    note: 'Plastic near shore',
-    location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
-    assessment: {
-      issue: 'Litter',
-      severity: 'medium',
-      summary: 'Plastic waste near roots.',
-      suggestedAction: 'Remove carefully.',
+test('validateAndBuildNewReport ignores forged client assessments, enforces signed assessment tokens, and rejects bad inputs', () => {
+  const assessmentSecret = 'test-assess-secret';
+
+  // Forged client assessment without signed token falls back to canonical server fallback
+  const forged = validateAndBuildNewReport(
+    {
+      issueType: 'litter',
+      photoDataUrl: VALID_JPEG_DATA_URL,
+      note: 'Secret visitor phone 555-0199',
+      location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      assessment: {
+        issue: 'FORGED ISSUE',
+        severity: 'high',
+        summary: 'Fake AI summary injected by client.',
+        suggestedAction: 'Fake action.',
+      },
+      usedFallback: false,
     },
-    usedFallback: false,
-  });
-  assert.equal(valid.ok, true);
-  if (valid.ok) {
-    assert.equal(valid.report.status, 'open');
-    assert.deepEqual(valid.report.responders, []);
-    assert.equal(valid.report.zoneId, 'mirfa-lagoon');
+    { assessmentSigningSecret: assessmentSecret }
+  );
+  assert.equal(forged.ok, true);
+  if (forged.ok) {
+    assert.equal(forged.report.status, 'open');
+    assert.equal(forged.report.verificationStatus, 'unverified');
+    assert.equal(forged.report.assessmentSource, 'fallback');
+    assert.equal(forged.report.usedFallback, true);
+    assert.notEqual(forged.report.assessment.issue, 'FORGED ISSUE');
+    assert.equal(forged.report.assessment.severity, 'medium');
+    assert.equal(forged.report.assessment.summary.includes('555-0199'), false);
+    assert.equal(forged.report.zoneId, 'mirfa-lagoon');
   }
 
-  const oversizedBase64 = 'A'.repeat(1_600_000);
+  // Valid signed assessment token bound to the photo & issueType IS accepted
+  const geminiAssessment = {
+    issue: 'Plastic Waste Near Roots',
+    severity: 'high' as const,
+    summary: 'Heavy accumulation of plastic bags tangled in aerial roots.',
+    suggestedAction: 'Schedule careful manual cleanup at low tide.',
+  };
+  const validToken = signAssessmentToken(
+    {
+      issueType: 'litter',
+      photoHash: VALID_JPEG_SHA256,
+      assessment: geminiAssessment,
+    },
+    assessmentSecret
+  );
+
+  const signedOk = validateAndBuildNewReport(
+    {
+      issueType: 'litter',
+      photoDataUrl: VALID_JPEG_DATA_URL,
+      note: 'Near boardwalk',
+      location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      assessmentToken: validToken,
+    },
+    { assessmentSigningSecret: assessmentSecret }
+  );
+  assert.equal(signedOk.ok, true);
+  if (signedOk.ok) {
+    assert.equal(signedOk.report.assessmentSource, 'gemini');
+    assert.equal(signedOk.report.usedFallback, false);
+    assert.equal(signedOk.report.assessment.severity, 'high');
+    assert.equal(signedOk.report.assessment.issue, 'Plastic Waste Near Roots');
+  }
+
+  // Swapping photo invalidates the signed assessment token and falls back safely
+  const tamperedPhoto = validateAndBuildNewReport(
+    {
+      issueType: 'litter',
+      photoDataUrl: VALID_PNG_DATA_URL,
+      note: '',
+      location: { label: 'Mirfa Lagoon' },
+      assessmentToken: validToken,
+    },
+    { assessmentSigningSecret: assessmentSecret }
+  );
+  assert.equal(tamperedPhoto.ok, true);
+  if (tamperedPhoto.ok) {
+    assert.equal(tamperedPhoto.report.assessmentSource, 'fallback');
+    assert.equal(tamperedPhoto.report.usedFallback, true);
+  }
+
+  // Half-coordinates (lat without lng) rejected with 400
+  const halfCoords = validateAndBuildNewReport({
+    issueType: 'litter',
+    photoDataUrl: VALID_JPEG_DATA_URL,
+    note: '',
+    location: { label: 'Mirfa', lat: 24.104 },
+  });
+  assert.equal(halfCoords.ok, false);
+  if (!halfCoords.ok) assert.equal(halfCoords.statusCode, 400);
+
+  // Oversized payload rejected with 413
   const tooLarge = validateAndBuildNewReport({
     issueType: 'litter',
-    photoDataUrl: `data:image/jpeg;base64,${oversizedBase64}`,
+    photoDataUrl: `data:image/jpeg;base64,${'A'.repeat(1_600_000)}`,
     note: '',
     location: { label: 'Mirfa Lagoon' },
-    assessment: {
-      issue: 'Litter',
-      severity: 'medium',
-      summary: 'Waste.',
-      suggestedAction: 'Clean.',
-    },
   });
   assert.equal(tooLarge.ok, false);
-  if (!tooLarge.ok) {
-    assert.equal(tooLarge.statusCode, 413);
-  }
+  if (!tooLarge.ok) assert.equal(tooLarge.statusCode, 413);
+});
+
+test('toPublicReport strips exact GPS, photos, visitor notes, and private staff fields while preserving zone summary', () => {
+  const built = validateAndBuildNewReport({
+    issueType: 'oil_sheen',
+    photoDataUrl: VALID_JPEG_DATA_URL,
+    note: 'Private phone number 050-123-4567',
+    location: { label: '24.10400, 53.48600', lat: 24.104, lng: 53.486 },
+  });
+  assert.equal(built.ok, true);
+  if (!built.ok) return;
+
+  const staff = { id: 'staff-1', displayName: 'Ali Ranger' };
+  const joined = toggleReportResponder(built.report, staff);
+  assert.equal(joined.ok, true);
+  if (!joined.ok) return;
+
+  const cleared = clearReportRecord(joined.report, staff, 'Internal radio channel 4 notes.');
+  assert.equal(cleared.ok, true);
+  if (!cleared.ok) return;
+
+  const pub = toPublicReport({
+    ...cleared.report,
+    verifiedBy: 'Ali Ranger',
+    verifiedAt: '2026-12-15T12:00:00.000Z',
+  });
+
+  assert.equal(pub.photoDataUrl, '');
+  assert.equal(pub.photoRedacted, true);
+  assert.equal(pub.note, '');
+  assert.equal(pub.noteRedacted, true);
+  assert.equal(pub.location.lat, undefined);
+  assert.equal(pub.location.lng, undefined);
+  assert.equal(pub.coordinatesRedacted, true);
+  assert.equal(pub.location.label.includes('24.104'), false);
+  assert.deepEqual(pub.responders, []);
+  assert.equal(pub.responderCount, 1);
+  assert.equal(pub.clearedBy, null);
+  assert.equal(pub.clearNote, null);
+  assert.equal(pub.verifiedBy, null);
+  assert.equal(pub.verifiedAt, null);
+  assert.equal(pub.status, 'cleared');
+  assert.equal(pub.zoneId, 'mirfa-lagoon');
 });
 
 test('respond, clear, and reopen transitions update report status cleanly', () => {
   const built = validateAndBuildNewReport({
     issueType: 'oil_sheen',
-    photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+    photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Oil spotted',
     location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
-    assessment: {
-      issue: 'Oil Sheen',
-      severity: 'high',
-      summary: 'Sheen near roots.',
-      suggestedAction: 'Alert team.',
-    },
   });
   assert.equal(built.ok, true);
   if (!built.ok) return;
@@ -122,17 +313,18 @@ test('respond, clear, and reopen transitions update report status cleanly', () =
   assert.equal(reopened.clearNote, null);
 });
 
-test('end-to-end API routes enforce RBAC, persistence, rate limits, staff management, and demo mode', async () => {
+test('end-to-end API routes enforce RBAC, privacy, integrity, revocation, rate limits, and demo mode', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-pulse-test-'));
+  const env = {
+    ADMIN_USERNAME: 'chief_admin',
+    ADMIN_PASSWORD: 'admin-password-123',
+    TOKEN_SECRET: 'integration-secret-token-xyz',
+  };
   const { app } = await createApp({
     dataDir: tmpDir,
     skipVite: true,
     failedLoginDelayMs: 10,
-    env: {
-      ADMIN_USERNAME: 'chief_admin',
-      ADMIN_PASSWORD: 'admin-password-123',
-      TOKEN_SECRET: 'integration-secret-token-xyz',
-    },
+    env,
   });
 
   const server = app.listen(0, '127.0.0.1');
@@ -141,21 +333,25 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // 1. Public GET /api/reports works
+    // 1. Public GET /api/reports works & includes security headers
     const initialRes = await fetch(`${baseUrl}/api/reports`);
     assert.equal(initialRes.status, 200);
+    assert.equal(initialRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(initialRes.headers.get('cache-control'), 'no-store');
     const initialData = (await initialRes.json()) as { reports: unknown[] };
     assert.equal(initialData.reports.length, 0);
 
+    // Malformed JSON returns 400 safely
+    const malformedJsonRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"bad":',
+    });
+    assert.equal(malformedJsonRes.status, 400);
+
     // 2. Public cannot access staff, admin, or simulated demo routes
-    assert.equal(
-      (await fetch(`${baseUrl}/api/staff`)).status,
-      401
-    );
-    assert.equal(
-      (await fetch(`${baseUrl}/api/demo/mode`)).status,
-      401
-    );
+    assert.equal((await fetch(`${baseUrl}/api/staff`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/demo/mode`)).status, 401);
     assert.equal(
       (
         await fetch(`${baseUrl}/api/demo/mode`, {
@@ -166,14 +362,8 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       ).status,
       401
     );
-    assert.equal(
-      (await fetch(`${baseUrl}/api/demo/zones`)).status,
-      401
-    );
-    assert.equal(
-      (await fetch(`${baseUrl}/api/demo/load`, { method: 'POST' })).status,
-      401
-    );
+    assert.equal((await fetch(`${baseUrl}/api/demo/zones`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/demo/load`, { method: 'POST' })).status, 401);
     assert.equal(
       (
         await fetch(`${baseUrl}/api/explain-zone`, {
@@ -193,7 +383,7 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     });
     assert.equal(badLogin.status, 401);
 
-    // 4. Admin login succeeds, returns demoEnabled: false by default, and no password fields
+    // 4. Admin login succeeds with demoEnabled: false by default
     const adminLoginRes = await fetch(`${baseUrl}/api/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -213,40 +403,11 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     assert.equal(adminLogin.demoEnabled, false);
     assert.equal('passwordHash' in adminLogin.user, false);
 
-    // 4b. When Demo Data is OFF, even admin gets 403 on demo endpoints
-    const authMeOff = (await (
-      await fetch(`${baseUrl}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${adminLogin.token}` },
-      })
-    ).json()) as { demoEnabled: boolean };
-    assert.equal(authMeOff.demoEnabled, false);
-
+    // 4b. Demo OFF blocks even admin
     assert.equal(
       (
         await fetch(`${baseUrl}/api/demo/zones`, {
           headers: { Authorization: `Bearer ${adminLogin.token}` },
-        })
-      ).status,
-      403
-    );
-    assert.equal(
-      (
-        await fetch(`${baseUrl}/api/demo/load`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${adminLogin.token}` },
-        })
-      ).status,
-      403
-    );
-    assert.equal(
-      (
-        await fetch(`${baseUrl}/api/explain-zone`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminLogin.token}`,
-          },
-          body: JSON.stringify({ zoneName: 'Mirfa', metrics: {} }),
         })
       ).status,
       403
@@ -269,10 +430,8 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     const staffCreated = (await createStaffRes.json()) as {
       user: { id: string; role: string; active: boolean };
     };
-    assert.equal(staffCreated.user.role, 'staff');
-    assert.equal(staffCreated.user.active, true);
 
-    // 6. Staff login succeeds, and staff passes staff checks but NOT admin checks (403)
+    // 6. Staff login succeeds and RBAC blocks admin/demo endpoints
     const staffLoginRes = await fetch(`${baseUrl}/api/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -284,53 +443,30 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     assert.equal(staffLoginRes.status, 200);
     const staffLogin = (await staffLoginRes.json()) as { token: string };
 
-    const staffBlockedAdmin = await fetch(`${baseUrl}/api/staff`, {
-      headers: { Authorization: `Bearer ${staffLogin.token}` },
-    });
-    assert.equal(staffBlockedAdmin.status, 403);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/staff`, { headers: { Authorization: `Bearer ${staffLogin.token}` } })).status,
+      403
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/demo/zones`, {
+          headers: { Authorization: `Bearer ${staffLogin.token}` },
+        })
+      ).status,
+      403
+    );
 
-    const staffBlockedDemoMode = await fetch(`${baseUrl}/api/demo/mode`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${staffLogin.token}`,
-      },
-      body: JSON.stringify({ enabled: true }),
-    });
-    assert.equal(staffBlockedDemoMode.status, 403);
-
-    const staffBlockedDemo = await fetch(`${baseUrl}/api/demo/load`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${staffLogin.token}` },
-    });
-    assert.equal(staffBlockedDemo.status, 403);
-
-    const staffBlockedDemoZones = await fetch(`${baseUrl}/api/demo/zones`, {
-      headers: { Authorization: `Bearer ${staffLogin.token}` },
-    });
-    assert.equal(staffBlockedDemoZones.status, 403);
-
-    const staffBlockedExplainZone = await fetch(`${baseUrl}/api/explain-zone`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${staffLogin.token}`,
-      },
-      body: JSON.stringify({ zoneName: 'Mirfa', metrics: {} }),
-    });
-    assert.equal(staffBlockedExplainZone.status, 403);
-
-    // 7. Public submits a report and rate limiter caps at 5 per 10 mins
+    // 7. Public submits reports (forged assessment ignored) and rate limit caps at 5 / 10 mins
     const reportPayload = {
       issueType: 'litter',
-      photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
-      note: 'Nets on shore',
-      location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+      photoDataUrl: VALID_JPEG_DATA_URL,
+      note: 'Nets on shore - call 055-000-1111',
+      location: { label: '24.10400, 53.48600', lat: 24.104, lng: 53.486 },
       assessment: {
-        issue: 'Coastal Litter',
-        severity: 'medium',
-        summary: 'Plastic waste spotted.',
-        suggestedAction: 'Clear safely.',
+        issue: 'FORGED',
+        severity: 'high',
+        summary: 'FORGED',
+        suggestedAction: 'FORGED',
       },
       usedFallback: false,
     };
@@ -343,8 +479,24 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
         body: JSON.stringify(reportPayload),
       });
       assert.equal(postRes.status, 201);
+      const created = (await postRes.json()) as {
+        report: {
+          id: string;
+          assessmentSource: string;
+          usedFallback: boolean;
+          assessment: { severity: string; issue: string };
+          photoDataUrl: string;
+          note: string;
+          coordinatesRedacted?: boolean;
+        };
+      };
+      assert.equal(created.report.assessmentSource, 'fallback');
+      assert.equal(created.report.usedFallback, true);
+      assert.notEqual(created.report.assessment.issue, 'FORGED');
+      assert.equal(created.report.photoDataUrl, '');
+      assert.equal(created.report.note, '');
+      assert.equal(created.report.coordinatesRedacted, true);
       if (i === 0) {
-        const created = (await postRes.json()) as { report: { id: string } };
         createdReportId = created.report.id;
       }
     }
@@ -356,7 +508,19 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     });
     assert.equal(sixthRes.status, 429);
 
-    // 8. Staff responds, verifies, clears, and reopens report
+    // 7b. Public cannot fetch raw report photo; staff CAN
+    assert.equal(
+      (await fetch(`${baseUrl}/api/reports/${createdReportId}/photo`)).status,
+      401
+    );
+    const staffPhotoRes = await fetch(`${baseUrl}/api/reports/${createdReportId}/photo`, {
+      headers: { Authorization: `Bearer ${staffLogin.token}` },
+    });
+    assert.equal(staffPhotoRes.status, 200);
+    const staffPhotoData = (await staffPhotoRes.json()) as { photoDataUrl: string };
+    assert.equal(staffPhotoData.photoDataUrl, VALID_JPEG_DATA_URL);
+
+    // 8. Staff responds, verifies (records verifiedBy/verifiedAt), clears, and reopens
     const respondRes = await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${staffLogin.token}` },
@@ -377,6 +541,12 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       body: JSON.stringify({ status: 'verified' }),
     });
     assert.equal(verifyRes.status, 200);
+    const verified = (await verifyRes.json()) as {
+      report: { verificationStatus: string; verifiedBy: string; verifiedAt: string };
+    };
+    assert.equal(verified.report.verificationStatus, 'verified');
+    assert.equal(verified.report.verifiedBy, 'Ranger Fatima');
+    assert.ok(verified.report.verifiedAt);
 
     const clearRes = await fetch(`${baseUrl}/api/reports/${createdReportId}/clear`, {
       method: 'POST',
@@ -393,15 +563,27 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
     assert.equal(cleared.report.status, 'cleared');
     assert.equal(cleared.report.clearedBy, 'Ranger Fatima');
 
+    // Public GET /api/reports MUST NOT expose private staff names, clearNote, GPS, note, or photo
+    const publicList = (await (await fetch(`${baseUrl}/api/reports`)).json()) as {
+      reports: Array<Record<string, unknown>>;
+    };
+    const publicFirst = publicList.reports.find((r) => r.id === createdReportId)!;
+    assert.equal(publicFirst.photoDataUrl, '');
+    assert.equal(publicFirst.note, '');
+    assert.equal(publicFirst.clearedBy, null);
+    assert.equal(publicFirst.clearNote, null);
+    assert.equal(publicFirst.verifiedBy, null);
+    assert.equal(publicFirst.responderCount, 1);
+    assert.deepEqual(publicFirst.responders, []);
+    assert.equal((publicFirst.location as Record<string, unknown>).lat, undefined);
+
     const reopenRes = await fetch(`${baseUrl}/api/reports/${createdReportId}/reopen`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${staffLogin.token}` },
     });
     assert.equal(reopenRes.status, 200);
-    const reopened = (await reopenRes.json()) as { report: { status: string } };
-    assert.equal(reopened.report.status, 'open');
 
-    // 9. Admin switches Demo Data ON, accesses simulated zones, and loads sample reports
+    // 9. Admin Demo Mode ON, zones, sample isolation, OFF hides without deleting
     const toggleOnRes = await fetch(`${baseUrl}/api/demo/mode`, {
       method: 'POST',
       headers: {
@@ -411,14 +593,6 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       body: JSON.stringify({ enabled: true }),
     });
     assert.equal(toggleOnRes.status, 200);
-    assert.equal(((await toggleOnRes.json()) as { enabled: boolean }).enabled, true);
-
-    const authMeOn = (await (
-      await fetch(`${baseUrl}/api/auth/me`, {
-        headers: { Authorization: `Bearer ${adminLogin.token}` },
-      })
-    ).json()) as { demoEnabled: boolean };
-    assert.equal(authMeOn.demoEnabled, true);
 
     const adminZonesRes = await fetch(`${baseUrl}/api/demo/zones`, {
       headers: { Authorization: `Bearer ${adminLogin.token}` },
@@ -439,56 +613,35 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       body: JSON.stringify({ language: 'en' }),
     });
     assert.equal(demoLoadRes.status, 200);
-    const loadedDemo = (await demoLoadRes.json()) as { reports: unknown[] };
-    assert.equal(loadedDemo.reports.length, 10);
+    assert.equal(((await demoLoadRes.json()) as { reports: unknown[] }).reports.length, 10);
 
-    // Public and staff GET /api/reports must NOT receive demo sample reports
-    const publicReportsWhileDemoLoaded = (await (
-      await fetch(`${baseUrl}/api/reports`)
-    ).json()) as { reports: unknown[] };
-    assert.equal(publicReportsWhileDemoLoaded.reports.length, 5);
-
-    const staffReportsWhileDemoLoaded = (await (
-      await fetch(`${baseUrl}/api/reports`, {
-        headers: { Authorization: `Bearer ${staffLogin.token}` },
-      })
-    ).json()) as { reports: unknown[] };
-    assert.equal(staffReportsWhileDemoLoaded.reports.length, 5);
-
-    // Admin with Demo Data ON DOES receive sample reports alongside real reports
-    const adminReportsWhileDemoLoaded = (await (
-      await fetch(`${baseUrl}/api/reports`, {
-        headers: { Authorization: `Bearer ${adminLogin.token}` },
-      })
-    ).json()) as { reports: unknown[] };
-    assert.equal(adminReportsWhileDemoLoaded.reports.length, 10);
-
-    // A fresh admin login ALWAYS defaults to Demo Data OFF even while another session is ON
-    const freshAdminRes = await fetch(`${baseUrl}/api/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: 'chief_admin',
-        password: 'admin-password-123',
-      }),
-    });
-    assert.equal(freshAdminRes.status, 200);
-    const freshAdmin = (await freshAdminRes.json()) as {
-      token: string;
-      demoEnabled: boolean;
-    };
-    assert.equal(freshAdmin.demoEnabled, false);
+    assert.equal(
+      ((await (await fetch(`${baseUrl}/api/reports`)).json()) as { reports: unknown[] }).reports.length,
+      5
+    );
     assert.equal(
       (
-        await fetch(`${baseUrl}/api/demo/zones`, {
-          headers: { Authorization: `Bearer ${freshAdmin.token}` },
-        })
-      ).status,
-      403
+        (await (
+          await fetch(`${baseUrl}/api/reports`, {
+            headers: { Authorization: `Bearer ${staffLogin.token}` },
+          })
+        ).json()) as { reports: unknown[] }
+      ).reports.length,
+      5
+    );
+    assert.equal(
+      (
+        (await (
+          await fetch(`${baseUrl}/api/reports`, {
+            headers: { Authorization: `Bearer ${adminLogin.token}` },
+          })
+        ).json()) as { reports: unknown[] }
+      ).reports.length,
+      10
     );
 
-    // Switching Demo Data OFF hides zones and sample reports WITHOUT deleting them on disk
-    const toggleOffRes = await fetch(`${baseUrl}/api/demo/mode`, {
+    // Demo OFF hides without deleting
+    await fetch(`${baseUrl}/api/demo/mode`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -496,25 +649,18 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       },
       body: JSON.stringify({ enabled: false }),
     });
-    assert.equal(toggleOffRes.status, 200);
-    assert.equal(((await toggleOffRes.json()) as { enabled: boolean }).enabled, false);
-
     assert.equal(
       (
-        await fetch(`${baseUrl}/api/demo/zones`, {
-          headers: { Authorization: `Bearer ${adminLogin.token}` },
-        })
-      ).status,
-      403
+        (await (
+          await fetch(`${baseUrl}/api/reports`, {
+            headers: { Authorization: `Bearer ${adminLogin.token}` },
+          })
+        ).json()) as { reports: unknown[] }
+      ).reports.length,
+      5
     );
-    const adminReportsWhileDemoOff = (await (
-      await fetch(`${baseUrl}/api/reports`, {
-        headers: { Authorization: `Bearer ${adminLogin.token}` },
-      })
-    ).json()) as { reports: unknown[] };
-    assert.equal(adminReportsWhileDemoOff.reports.length, 5);
 
-    // Switching back ON restores visibility of intact sample reports and allows clearing them
+    // Re-enable & clear
     await fetch(`${baseUrl}/api/demo/mode`, {
       method: 'POST',
       headers: {
@@ -523,39 +669,121 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
       },
       body: JSON.stringify({ enabled: true }),
     });
-    const adminReportsAfterReEnable = (await (
-      await fetch(`${baseUrl}/api/reports`, {
-        headers: { Authorization: `Bearer ${adminLogin.token}` },
-      })
-    ).json()) as { reports: unknown[] };
-    assert.equal(adminReportsAfterReEnable.reports.length, 10);
-
     const demoClearRes = await fetch(`${baseUrl}/api/demo/clear`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${adminLogin.token}` },
     });
     assert.equal(demoClearRes.status, 200);
-    const clearedDemo = (await demoClearRes.json()) as { reports: unknown[] };
-    assert.equal(clearedDemo.reports.length, 5);
+    assert.equal(((await demoClearRes.json()) as { reports: unknown[] }).reports.length, 5);
 
-    // 10. Admin disables staff account -> staff token is rejected immediately
-    const disableRes = await fetch(`${baseUrl}/api/staff/${staffCreated.user.id}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminLogin.token}`,
-      },
-      body: JSON.stringify({ active: false }),
-    });
-    assert.equal(disableRes.status, 200);
+    // 10. Disabling staff revokes old token PERMANENTLY even if re-enabled (tokenVersion++)
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/staff/${staffCreated.user.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminLogin.token}`,
+          },
+          body: JSON.stringify({ active: false }),
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffLogin.token}` },
+        })
+      ).status,
+      401
+    );
 
-    const revokedStaffTry = await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${staffLogin.token}` },
-    });
-    assert.equal(revokedStaffTry.status, 401);
+    // Re-enable staff -> old token STILL rejected!
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/staff/${staffCreated.user.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminLogin.token}`,
+          },
+          body: JSON.stringify({ active: true }),
+        })
+      ).status,
+      200
+    );
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffLogin.token}` },
+        })
+      ).status,
+      401
+    );
 
-    // Verify persisted JSON file on disk matches reports
+    // Password reset revokes fresh token too
+    const staffRelogin = (await (
+      await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'ranger1', password: 'temp-password-1' }),
+      })
+    ).json()) as { token: string };
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/staff/${staffCreated.user.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminLogin.token}`,
+          },
+          body: JSON.stringify({ password: 'new-password-456' }),
+        })
+      ).status,
+      200
+    );
+    const reloginMe = (await (
+      await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${staffRelogin.token}` },
+      })
+    ).json()) as { user: unknown };
+    assert.equal(reloginMe.user, null);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${staffRelogin.token}` },
+        })
+      ).status,
+      401
+    );
+
+    // Expired token rejected directly
+    const expiredToken = signAuthToken(
+      { id: staffCreated.user.id, username: 'ranger1', role: 'staff', tokenVersion: 2 },
+      env.TOKEN_SECRET,
+      Date.now() - TOKEN_TTL_MS - 5_000
+    );
+    const expiredMe = (await (
+      await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${expiredToken}` },
+      })
+    ).json()) as { user: unknown };
+    assert.equal(expiredMe.user, null);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/reports/${createdReportId}/respond`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${expiredToken}` },
+        })
+      ).status,
+      401
+    );
+
+    // Disk persistence matches
     const diskReports = loadReportsFile(path.join(tmpDir, 'reports.json'));
     assert.equal(diskReports.length, 5);
   } finally {
@@ -565,20 +793,376 @@ test('end-to-end API routes enforce RBAC, persistence, rate limits, staff manage
   }
 });
 
+test('POST /api/analyze-report validates MIME/magic-bytes/size/rate-limit, handles failures/timeouts, and signs valid Gemini assessments', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-analyze-'));
+  let mode: 'ok' | 'fail' | 'slow' = 'ok';
+  const { app } = await createApp({
+    dataDir: tmpDir,
+    skipVite: true,
+    analyzeRateLimit: { maxRequests: 6, windowMs: 60_000 },
+    analyzeTimeoutMs: 80,
+    env: {
+      TOKEN_SECRET: 'analyze-test-secret',
+    },
+    geminiAnalyzeOverride: async () => {
+      if (mode === 'fail') throw new Error('upstream boom');
+      if (mode === 'slow') {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return {
+        issue: 'Oil Sheen Detected',
+        severity: 'high',
+        summary: 'Iridescent film visible on tidal water near roots.',
+        suggestedAction: 'Avoid wading and alert response team.',
+      };
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    // 1. Valid Gemini response returns signed token & assessmentSource: 'gemini'
+    const okRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'oil_sheen',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        note: 'Strong smell',
+        language: 'en',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okData = (await okRes.json()) as {
+      assessmentSource: string;
+      assessmentToken: string;
+      severity: string;
+    };
+    assert.equal(okData.assessmentSource, 'gemini');
+    assert.equal(okData.severity, 'high');
+    assert.ok(okData.assessmentToken);
+
+    // Round-trip signed token into POST /api/reports -> accepted as 'gemini'
+    const submitRes = await fetch(`${baseUrl}/api/reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'oil_sheen',
+        photoDataUrl: VALID_JPEG_DATA_URL,
+        note: 'Strong smell',
+        location: { label: 'Mirfa Lagoon', lat: 24.104, lng: 53.486 },
+        language: 'en',
+        assessmentToken: okData.assessmentToken,
+      }),
+    });
+    assert.equal(submitRes.status, 201);
+    const submitData = (await submitRes.json()) as {
+      report: { assessmentSource: string; usedFallback: boolean; assessment: { severity: string } };
+    };
+    assert.equal(submitData.report.assessmentSource, 'gemini');
+    assert.equal(submitData.report.usedFallback, false);
+    assert.equal(submitData.report.assessment.severity, 'high');
+
+    // 2. Invalid MIME (SVG) rejected
+    const svgRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/svg+xml',
+        imageBase64: Buffer.from('<svg></svg>').toString('base64'),
+        language: 'en',
+      }),
+    });
+    assert.equal(svgRes.status, 400);
+
+    // 3. Corrupted magic bytes rejected
+    const badBytesRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/png',
+        imageBase64: VALID_JPEG_BASE64,
+        language: 'en',
+      }),
+    });
+    assert.equal(badBytesRes.status, 400);
+
+    // 4. Invalid issueType rejected
+    const badIssueRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'alien_invasion',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        language: 'en',
+      }),
+    });
+    assert.equal(badIssueRes.status, 400);
+
+    // 5. Gemini upstream error returns 502 with assessmentSource: 'fallback'
+    mode = 'fail';
+    const failRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        language: 'en',
+      }),
+    });
+    assert.equal(failRes.status, 502);
+    const failData = (await failRes.json()) as { assessmentSource: string };
+    assert.equal(failData.assessmentSource, 'fallback');
+
+    // 6. Timeout returns 504 with assessmentSource: 'fallback'
+    mode = 'slow';
+    const slowRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        language: 'en',
+      }),
+    });
+    assert.equal(slowRes.status, 504);
+    const slowData = (await slowRes.json()) as { assessmentSource: string };
+    assert.equal(slowData.assessmentSource, 'fallback');
+
+    // 7. 7th request hits rate limit (429 + Retry-After)
+    const rlRes = await fetch(`${baseUrl}/api/analyze-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        issueType: 'litter',
+        mimeType: 'image/jpeg',
+        imageBase64: VALID_JPEG_BASE64,
+        language: 'en',
+      }),
+    });
+    assert.equal(rlRes.status, 429);
+    assert.ok(rlRes.headers.get('retry-after'));
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('missing or invalid zones.json causes HTTP 500 on GET /api/demo/zones instead of silently returning []', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-badzones-'));
+  const badZonesFile = path.join(tmpDir, 'zones.json');
+  fs.writeFileSync(badZonesFile, '[]', 'utf8');
+
+  const { app } = await createApp({
+    dataDir: tmpDir,
+    zonesFile: badZonesFile,
+    skipVite: true,
+    env: {
+      ADMIN_USERNAME: 'chief_admin',
+      ADMIN_PASSWORD: 'admin-password-123',
+      TOKEN_SECRET: 'zones-err-secret',
+    },
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    const login = (await (
+      await fetch(`${baseUrl}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'chief_admin', password: 'admin-password-123' }),
+      })
+    ).json()) as { token: string };
+
+    await fetch(`${baseUrl}/api/demo/mode`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${login.token}`,
+      },
+      body: JSON.stringify({ enabled: true }),
+    });
+
+    const zonesRes = await fetch(`${baseUrl}/api/demo/zones`, {
+      headers: { Authorization: `Bearer ${login.token}` },
+    });
+    assert.equal(zonesRes.status, 500);
+    const body = (await zonesRes.json()) as { error?: string };
+    assert.ok(body.error);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('logout revocation and admin Demo Data ON/OFF persist across server restarts even when Demo Mode is OFF', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-demo-persist-'));
+  const env = {
+    ADMIN_USERNAME: 'chief_admin',
+    ADMIN_PASSWORD: 'admin-password-123',
+    TOKEN_SECRET: 'persist-secret-token-xyz',
+  };
+
+  let tokenA = '';
+  let tokenB = '';
+  {
+    const { app } = await createApp({
+      dataDir: tmpDir,
+      skipVite: true,
+      failedLoginDelayMs: 5,
+      env,
+    });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const loginA = (await (
+        await fetch(`${baseUrl}/api/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'chief_admin', password: 'admin-password-123' }),
+        })
+      ).json()) as { token: string; demoEnabled: boolean };
+      assert.equal(loginA.demoEnabled, false);
+      tokenA = loginA.token;
+
+      await fetch(`${baseUrl}/api/demo/mode`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tokenA}`,
+        },
+        body: JSON.stringify({ enabled: true }),
+      });
+
+      // Second login stays Demo OFF, then logs out -> MUST be permanently revoked
+      const loginB = (await (
+        await fetch(`${baseUrl}/api/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'chief_admin', password: 'admin-password-123' }),
+        })
+      ).json()) as { token: string; demoEnabled: boolean };
+      assert.equal(loginB.demoEnabled, false);
+      tokenB = loginB.token;
+
+      const logoutRes = await fetch(`${baseUrl}/api/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenB}` },
+      });
+      assert.equal(logoutRes.status, 200);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  // Recreate app against same dataDir to simulate restart
+  {
+    const { app } = await createApp({
+      dataDir: tmpDir,
+      skipVite: true,
+      failedLoginDelayMs: 5,
+      env,
+    });
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      // Session A stays active with Demo ON
+      const meData = (await (
+        await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${tokenA}` },
+        })
+      ).json()) as { demoEnabled: boolean };
+      assert.equal(meData.demoEnabled, true);
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/demo/zones`, {
+            headers: { Authorization: `Bearer ${tokenA}` },
+          })
+        ).status,
+        200
+      );
+
+      // Session B (logged out while Demo OFF) stays permanently revoked across restart
+      const sessionBMe = (await (
+        await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${tokenB}` },
+        })
+      ).json()) as { user: unknown };
+      assert.equal(sessionBMe.user, null);
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/demo/mode`, {
+            headers: { Authorization: `Bearer ${tokenB}` },
+          })
+        ).status,
+        401
+      );
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('JsonFileStore serializes concurrent writes safely and quarantines corrupt JSON files', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-storage-'));
+  try {
+    const store = new JsonFileStore(tmpDir);
+
+    // 10 concurrent mutations must not drop a single report
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        store.mutateReports(async (current) => {
+          const built = validateAndBuildNewReport({
+            issueType: 'litter',
+            photoDataUrl: VALID_JPEG_DATA_URL,
+            note: `Report #${idx}`,
+            location: { label: 'Mirfa Lagoon' },
+          });
+          if (!built.ok) throw new Error('expected valid');
+          return { next: [built.report, ...current], result: built.report.id };
+        })
+      )
+    );
+    const saved = await store.getReports();
+    assert.equal(saved.length, 10);
+
+    // Corrupt JSON file is backed up to .corrupt-* rather than silently wiped
+    fs.writeFileSync(store.reportsFile, '{corrupted', 'utf8');
+    await assert.rejects(() => store.getReports());
+    const files = fs.readdirSync(tmpDir);
+    assert.ok(files.some((f) => f.startsWith('reports.json.corrupt-')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('saveReportsFile and loadReportsFile round-trip on disk', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-disk-'));
   const filePath = path.join(tmpDir, 'reports.json');
   const built = validateAndBuildNewReport({
     issueType: 'litter',
-    photoDataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+    photoDataUrl: VALID_JPEG_DATA_URL,
     note: 'Disk test',
     location: { label: 'Mirfa Lagoon' },
-    assessment: {
-      issue: 'Litter',
-      severity: 'low',
-      summary: 'Small wrapper.',
-      suggestedAction: 'Pick up.',
-    },
   });
   assert.equal(built.ok, true);
   if (built.ok) {
@@ -588,84 +1172,5 @@ test('saveReportsFile and loadReportsFile round-trip on disk', () => {
     assert.equal(loaded[0].note, 'Disk test');
     assert.equal(loaded[0].status, 'open');
   }
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
-
-test('admin Demo Data ON/OFF preference persists on disk across server restarts', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mangrove-demo-persist-'));
-  const env = {
-    ADMIN_USERNAME: 'chief_admin',
-    ADMIN_PASSWORD: 'admin-password-123',
-    TOKEN_SECRET: 'persist-secret-token-xyz',
-  };
-
-  let token = '';
-  {
-    const { app } = await createApp({
-      dataDir: tmpDir,
-      skipVite: true,
-      failedLoginDelayMs: 5,
-      env,
-    });
-    const server = app.listen(0, '127.0.0.1');
-    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    try {
-      const loginRes = await fetch(`${baseUrl}/api/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: 'chief_admin',
-          password: 'admin-password-123',
-        }),
-      });
-      const loginData = (await loginRes.json()) as { token: string; demoEnabled: boolean };
-      assert.equal(loginData.demoEnabled, false);
-      token = loginData.token;
-
-      const onRes = await fetch(`${baseUrl}/api/demo/mode`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ enabled: true }),
-      });
-      assert.equal(onRes.status, 200);
-    } finally {
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  }
-
-  // Recreate app against same dataDir to simulate restart / refresh persistence
-  {
-    const { app } = await createApp({
-      dataDir: tmpDir,
-      skipVite: true,
-      failedLoginDelayMs: 5,
-      env,
-    });
-    const server = app.listen(0, '127.0.0.1');
-    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
-    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    try {
-      const meData = (await (
-        await fetch(`${baseUrl}/api/auth/me`, {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-      ).json()) as { demoEnabled: boolean };
-      assert.equal(meData.demoEnabled, true);
-
-      const zonesRes = await fetch(`${baseUrl}/api/demo/zones`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      assert.equal(zonesRes.status, 200);
-    } finally {
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  }
-
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

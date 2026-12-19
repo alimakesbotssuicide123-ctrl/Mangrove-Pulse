@@ -1,5 +1,5 @@
-import { Activity, AlertTriangle, CheckCircle2, ClipboardList, ExternalLink, Info, Loader2, MapPin, PlusCircle } from 'lucide-react';
-import { buildGoogleMapsUrl } from '../lib/reportUtils.ts';
+import { Activity, AlertTriangle, CheckCircle2, ClipboardList, ExternalLink, Info, Loader2, MapPin, PlusCircle, ShieldAlert, Sparkles } from 'lucide-react';
+import { buildGoogleMapsUrl, resolveVerificationStatus } from '../lib/reportUtils.ts';
 import type { Translations } from '../lib/i18n.ts';
 import { AL_DHAFRA_ZONE_LOCATIONS } from '../lib/zoneLocations.ts';
 import { resolveReportZoneId } from '../lib/zoneRisk.ts';
@@ -67,6 +67,9 @@ export function AiResultScreen({
       ? t.result.saveTooLargeError
       : t.result.saveGenericError;
 
+  const isFallback = report.assessmentSource === 'fallback' || report.usedFallback;
+  const verificationStatus = resolveVerificationStatus(report);
+
   return (
     <div className="mx-auto max-w-2xl space-y-5">
       <div className="rounded-3xl bg-white border border-teal-950/10 overflow-hidden shadow-xs">
@@ -89,6 +92,32 @@ export function AiResultScreen({
             />
           </div>
 
+          <div className="flex flex-wrap items-center gap-2" data-testid="result-provenance-badges">
+            {isFallback ? (
+              <span
+                data-testid="assessment-source-fallback"
+                className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-semibold text-amber-950"
+              >
+                <Info className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                <span>{t.result.fallbackSourceBadge}</span>
+              </span>
+            ) : (
+              <span
+                data-testid="assessment-source-gemini"
+                className="inline-flex items-center gap-1.5 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-950"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-sky-700 shrink-0" aria-hidden="true" />
+                <span>{t.result.aiSourceBadge}</span>
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-teal-950/15 bg-teal-50/70 px-2.5 py-1 text-xs font-semibold text-teal-900">
+              <ShieldAlert className="h-3.5 w-3.5 text-teal-700 shrink-0" aria-hidden="true" />
+              <span>
+                {t.result.verificationHeading}: {t.verification[verificationStatus]}
+              </span>
+            </span>
+          </div>
+
           {saveError ? (
             <div
               role="alert"
@@ -100,7 +129,7 @@ export function AiResultScreen({
                 <p>{saveErrorMessage}</p>
               </div>
             </div>
-          ) : report.usedFallback ? (
+          ) : isFallback ? (
             <div className="flex items-start gap-3 rounded-2xl bg-amber-50 border border-amber-200 p-4 text-sm text-amber-950">
               <Info className="h-5 w-5 shrink-0 text-amber-700 mt-0.5" aria-hidden="true" />
               <p>

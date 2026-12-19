@@ -46,19 +46,19 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-30 pt-[env(safe-area-inset-top)] bg-white/95 backdrop-blur-md border-b border-teal-950/10">
-      <div className="mx-auto flex h-[54px] md:h-16 max-w-5xl items-center justify-between gap-1.5 sm:gap-4 px-2.5 sm:px-6">
+      <div className="mx-auto flex h-[54px] md:h-16 max-w-6xl items-center justify-between gap-1.5 sm:gap-4 px-2.5 sm:px-6">
         <button
           type="button"
           onClick={() => onNavigate('home')}
-          className="inline-flex min-h-[44px] min-w-0 items-center gap-1 sm:gap-2 text-[14px] sm:text-lg font-bold tracking-tight text-teal-950 rounded-lg px-0.5 sm:px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+          className="inline-flex min-h-[44px] min-w-0 md:shrink-0 items-center gap-1 sm:gap-2 text-[14px] sm:text-lg font-bold tracking-tight text-teal-950 rounded-lg px-0.5 sm:px-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
         >
           <Sprout className="h-4.5 w-4.5 sm:h-5 sm:w-5 text-teal-700 shrink-0" aria-hidden="true" />
-          <span className="truncate">{t.appName}</span>
+          <span className="truncate md:whitespace-nowrap">{t.appName}</span>
         </button>
 
         <nav
           aria-label="Primary navigation"
-          className="hidden md:flex items-center gap-5"
+          className="hidden md:flex items-center gap-4"
         >
           {navItems.map((item) => {
             const isActive = resolvedActive === item.id;

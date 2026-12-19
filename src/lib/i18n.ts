@@ -82,12 +82,16 @@ export interface Translations {
     savedOutsideNotice: string;
     fallbackNotice: string;
     fallbackOutsideNotice: string;
+    aiSourceBadge: string;
+    fallbackSourceBadge: string;
     saveErrorTitle: string;
     saveRateLimitError: string;
     saveTooLargeError: string;
     saveGenericError: string;
     issueHeading: string;
     severityHeading: string;
+    assessmentSourceHeading: string;
+    verificationHeading: string;
     summaryHeading: string;
     actionHeading: string;
     locationHeading: string;
@@ -125,7 +129,12 @@ export interface Translations {
     emptyClearedSubtitle: string;
     emptyCta: string;
     openMaps: string;
+    aiTag: string;
     fallbackTag: string;
+    privacyNotice: string;
+    photoStaffOnly: string;
+    gpsStaffOnly: string;
+    noteStaffOnly: string;
     notePrefix: string;
     linkedZonePrefix: string;
   };
@@ -360,9 +369,11 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       savedOutsideNotice:
         'Report saved. Location is outside monitored zones, so it does not affect zone scores.',
       fallbackNotice:
-        'AI analysis was unavailable, so a standard guide was used. Your report is still saved and linked.',
+        'AI analysis was unavailable, so a fallback guide was used (not AI-verified). Your report is still saved and linked.',
       fallbackOutsideNotice:
-        'AI analysis was unavailable, so a standard guide was used. Your report was saved as outside monitored zones.',
+        'AI analysis was unavailable, so a fallback guide was used (not AI-verified). Your report was saved as outside monitored zones.',
+      aiSourceBadge: 'AI assessment — unverified by staff',
+      fallbackSourceBadge: 'Fallback guide — AI unavailable',
       saveErrorTitle: 'Analysis completed, but the report could not be saved',
       saveRateLimitError:
         'Too many reports were submitted from this connection. Please wait up to 10 minutes before submitting again.',
@@ -372,6 +383,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         'Could not save the report to the server right now. Please try again.',
       issueHeading: 'Detected issue',
       severityHeading: 'Severity',
+      assessmentSourceHeading: 'Assessment source',
+      verificationHeading: 'Field verification',
       summaryHeading: 'Summary',
       actionHeading: 'Suggested action',
       locationHeading: 'Location',
@@ -413,7 +426,13 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         'Reports closed by staff with a resolution note will appear here.',
       emptyCta: 'Report a problem',
       openMaps: 'Google Maps',
-      fallbackTag: 'Offline guide',
+      aiTag: 'AI assessment',
+      fallbackTag: 'Fallback guide (AI unavailable)',
+      privacyNotice:
+        'For privacy, public reports hide exact GPS coordinates, uploaded photos, visitor notes, and staff details. Sign in as staff to review full details.',
+      photoStaffOnly: 'Photo visible to staff',
+      gpsStaffOnly: 'Exact GPS visible to staff',
+      noteStaffOnly: 'Visitor note visible to staff only',
       notePrefix: 'Note:',
       linkedZonePrefix: 'Zone:',
     },
@@ -755,9 +774,11 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       savedOutsideNotice:
         'تم حفظ البلاغ. الموقع خارج المناطق المرصودة لذا لا يؤثر على درجات المناطق.',
       fallbackNotice:
-        'تعذر الاتصال بالتحليل الذكي، لذا تم استخدام التقييم الإرشادي وحفظ البلاغ وربطه بالمنطقة.',
+        'تعذر الاتصال بالتحليل الذكي، لذا تم استخدام دليل احتياطي (ليس تحققاً بالذكاء الاصطناعي) وحفظ البلاغ وربطه بالمنطقة.',
       fallbackOutsideNotice:
-        'تعذر الاتصال بالتحليل الذكي، لذا تم استخدام التقييم الإرشادي وحفظ البلاغ كموقع خارج المناطق المرصودة.',
+        'تعذر الاتصال بالتحليل الذكي، لذا تم استخدام دليل احتياطي (ليس تحققاً بالذكاء الاصطناعي) وحفظ البلاغ كموقع خارج المناطق المرصودة.',
+      aiSourceBadge: 'تقييم بالذكاء الاصطناعي — غير مؤكّد ميدانياً',
+      fallbackSourceBadge: 'دليل احتياطي — التحليل الذكي غير متاح',
       saveErrorTitle: 'تم تحليل الصورة، ولكن تعذر حفظ البلاغ على الخادم',
       saveRateLimitError:
         'تم إرسال عدد كبير من البلاغات من هذا الاتصال. يرجى الانتظار حتى 10 دقائق قبل الإرسال مجدداً.',
@@ -767,6 +788,8 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         'تعذر حفظ البلاغ على الخادم حالياً. يرجى المحاولة مرة أخرى.',
       issueHeading: 'المشكلة المرصودة',
       severityHeading: 'درجة الخطورة',
+      assessmentSourceHeading: 'مصدر التقييم',
+      verificationHeading: 'حالة التحقق الميداني',
       summaryHeading: 'الملخص',
       actionHeading: 'الإجراء المقترح',
       locationHeading: 'الموقع',
@@ -808,7 +831,13 @@ export const TRANSLATIONS: Record<Language, Translations> = {
         'ستظهر هنا البلاغات التي أغلقها الموظفون مع ملاحظة المعالجة.',
       emptyCta: 'الإبلاغ عن مشكلة',
       openMaps: 'خرائط جوجل',
-      fallbackTag: 'تقييم إرشادي',
+      aiTag: 'تقييم بالذكاء الاصطناعي',
+      fallbackTag: 'دليل احتياطي (التحليل الذكي غير متاح)',
+      privacyNotice:
+        'حفاظاً على الخصوصية، تُخفي القائمة العامة الإحداثيات الدقيقة والصور المرفوعة وملاحظات الزوار وبيانات الموظفين. سجّل الدخول كموظف لعرض التفاصيل الكاملة.',
+      photoStaffOnly: 'الصورة متاحة للموظفين فقط',
+      gpsStaffOnly: 'الإحداثيات الدقيقة متاحة للموظفين فقط',
+      noteStaffOnly: 'ملاحظة المُبلّغ متاحة للموظفين فقط',
       notePrefix: 'ملاحظة:',
       linkedZonePrefix: 'المنطقة:',
     },

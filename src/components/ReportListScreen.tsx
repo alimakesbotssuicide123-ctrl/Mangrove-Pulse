@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Hand,
   Loader2,
+  Lock,
   MapPin,
   RotateCcw,
   Users,
@@ -165,6 +166,17 @@ export function ReportListScreen({
         </div>
       </div>
 
+      {!isStaff && (
+        <div
+          role="note"
+          data-testid="public-privacy-notice"
+          className="flex items-start gap-2.5 rounded-2xl border border-teal-950/10 bg-teal-50/70 px-4 py-3 text-xs sm:text-sm text-teal-900/85"
+        >
+          <Lock className="h-4 w-4 text-teal-700 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{t.reportList.privacyNotice}</span>
+        </div>
+      )}
+
       {loadError && (
         <div
           role="alert"
@@ -240,6 +252,10 @@ export function ReportListScreen({
             const isSampleReport = Boolean(
               report.isSample || report.id.startsWith('sample-')
             );
+            const isFallback =
+              report.assessmentSource === 'fallback' || Boolean(report.usedFallback);
+            const showPhoto = Boolean(report.photoDataUrl) && !report.photoRedacted;
+            const showMapsLink = !report.coordinatesRedacted;
             const isBusy = busyReportId === report.id;
 
             return (
@@ -248,11 +264,23 @@ export function ReportListScreen({
                 className="rounded-2xl bg-white border border-teal-950/10 overflow-hidden shadow-xs flex flex-col"
               >
                 <div className="flex items-start gap-3 sm:gap-4 p-4 sm:p-5">
-                  <img
-                    src={report.photoDataUrl}
-                    alt={issueLabel}
-                    className="h-20 w-20 sm:h-24 sm:w-24 shrink-0 rounded-xl object-cover bg-teal-50 border border-teal-950/10"
-                  />
+                  {showPhoto ? (
+                    <img
+                      src={report.photoDataUrl}
+                      alt={issueLabel}
+                      className="h-20 w-20 sm:h-24 sm:w-24 shrink-0 rounded-xl object-cover bg-teal-50 border border-teal-950/10"
+                    />
+                  ) : (
+                    <div
+                      className="h-20 w-20 sm:h-24 sm:w-24 shrink-0 rounded-xl bg-teal-50 border border-teal-950/10 flex flex-col items-center justify-center gap-1 p-1.5 text-center text-teal-800/75"
+                      aria-label={t.reportList.photoStaffOnly}
+                    >
+                      <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span className="text-[10px] font-medium leading-tight">
+                        {t.reportList.photoStaffOnly}
+                      </span>
+                    </div>
+                  )}
 
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -282,18 +310,28 @@ export function ReportListScreen({
                       <span>
                         {t.reportList.linkedZonePrefix} {zoneName}
                       </span>
-                      {report.usedFallback && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{t.reportList.fallbackTag}</span>
-                        </>
-                      )}
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className={
+                          isFallback
+                            ? 'font-medium text-amber-900'
+                            : 'font-medium text-sky-900'
+                        }
+                      >
+                        {isFallback ? t.reportList.fallbackTag : t.reportList.aiTag}
+                      </span>
                     </div>
 
-                    {report.note && (
+                    {report.note ? (
                       <p className="text-sm text-teal-950/80 line-clamp-2">
                         {t.reportList.notePrefix} {report.note}
                       </p>
+                    ) : (
+                      report.noteRedacted && (
+                        <p className="text-xs text-teal-900/60 italic">
+                          {t.reportList.noteStaffOnly}
+                        </p>
+                      )
                     )}
                   </div>
                 </div>
@@ -439,15 +477,22 @@ export function ReportListScreen({
                     <MapPin className="h-3.5 w-3.5 text-teal-700 shrink-0" aria-hidden="true" />
                     <span className="truncate">{report.location.label}</span>
                   </span>
-                  <a
-                    href={mapsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100/70 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
-                  >
-                    <span>{t.reportList.openMaps}</span>
-                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  </a>
+                  {showMapsLink ? (
+                    <a
+                      href={mapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100/70 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
+                    >
+                      <span>{t.reportList.openMaps}</span>
+                      <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    </a>
+                  ) : (
+                    <span className="inline-flex min-h-[44px] items-center gap-1 px-2 text-[11px] font-medium text-teal-900/65 whitespace-nowrap shrink-0">
+                      <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      <span>{t.reportList.gpsStaffOnly}</span>
+                    </span>
+                  )}
                 </div>
               </li>
             );

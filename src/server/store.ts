@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildFallbackAssessment } from '../lib/aiSchema.ts';
 import { resolveReportStatus, resolveVerificationStatus } from '../lib/reportUtils.ts';
 import { buildSampleReports } from '../lib/sampleReports.ts';
+import { AL_DHAFRA_ZONE_LOCATIONS } from '../lib/zoneLocations.ts';
 import { findNearestZone } from '../lib/zoneRisk.ts';
 import type {
+  AiAssessment,
+  AssessmentSource,
   IssueType,
   Language,
   MangroveReport,
@@ -12,13 +16,14 @@ import type {
   PublicUser,
   ReportLocation,
   ReportResponder,
-  Severity,
   StoredUser,
   VerificationStatus,
 } from '../types/report.ts';
-import { hashPassword } from './auth.ts';
+import { hashPassword, verifyAssessmentToken } from './auth.ts';
+import { MAX_IMAGE_BYTES, validateImageDataUrl } from './imageValidation.ts';
 
-export const MAX_REPORT_PAYLOAD_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB
+export const MAX_REPORT_PAYLOAD_BYTES = MAX_IMAGE_BYTES; // 1.5 MB
+export const EXPECTED_DEMO_ZONE_COUNT = 6;
 
 const ALLOWED_ISSUE_TYPES = new Set<IssueType>([
   'litter',
@@ -28,13 +33,21 @@ const ALLOWED_ISSUE_TYPES = new Set<IssueType>([
   'healthy_regrowth',
 ]);
 
-const ALLOWED_SEVERITIES = new Set<Severity>(['low', 'medium', 'high']);
-
 const ALLOWED_VERIFICATIONS = new Set<VerificationStatus>([
   'unverified',
   'verified',
   'false_alarm',
 ]);
+
+const RAW_COORDS_LABEL_RE =
+  /^\s*-?\d{1,3}(?:\.\d+)?\s*[,;\s]\s*-?\d{1,3}(?:\.\d+)?\s*$/;
+
+export class ZoneDataError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ZoneDataError';
+  }
+}
 
 function readJsonArrayFile<T>(filePath: string): T[] {
   try {
@@ -53,25 +66,138 @@ function readJsonArrayFile<T>(filePath: string): T[] {
   }
 }
 
+export function validateZonesData(raw: unknown, sourceLabel: string = 'zones.json'): MangroveZone[] {
+  if (!Array.isArray(raw)) {
+    throw new ZoneDataError(`Invalid zone dataset (${sourceLabel}): expected a JSON array.`);
+  }
+  if (raw.length !== EXPECTED_DEMO_ZONE_COUNT) {
+    throw new ZoneDataError(
+      `Invalid zone dataset (${sourceLabel}): expected exactly ${EXPECTED_DEMO_ZONE_COUNT} demonstration zones, found ${raw.length}.`
+    );
+  }
+
+  const expectedIds = new Set(AL_DHAFRA_ZONE_LOCATIONS.map((z) => z.id));
+  const seenIds = new Set<string>();
+  const validated: MangroveZone[] = [];
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') {
+      throw new ZoneDataError(`Invalid zone dataset (${sourceLabel}): entry #${i} is not an object.`);
+    }
+    const z = item as Record<string, unknown>;
+    if (typeof z.id !== 'string' || !/^[a-z0-9-]+$/.test(z.id)) {
+      throw new ZoneDataError(`Invalid zone dataset (${sourceLabel}): entry #${i} has an invalid id.`);
+    }
+    if (seenIds.has(z.id)) {
+      throw new ZoneDataError(`Invalid zone dataset (${sourceLabel}): duplicate zone id "${z.id}".`);
+    }
+    if (!expectedIds.has(z.id)) {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): unexpected zone id "${z.id}".`
+      );
+    }
+    if (z.provenance !== 'simulated') {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): zone "${z.id}" must declare "provenance": "simulated".`
+      );
+    }
+    if (typeof z.name !== 'string' || !z.name.trim() || typeof z.nameAr !== 'string' || !z.nameAr.trim()) {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): zone "${z.id}" is missing English or Arabic name.`
+      );
+    }
+    if (
+      typeof z.lat !== 'number' ||
+      !Number.isFinite(z.lat) ||
+      z.lat < -90 ||
+      z.lat > 90 ||
+      typeof z.lng !== 'number' ||
+      !Number.isFinite(z.lng) ||
+      z.lng < -180 ||
+      z.lng > 180
+    ) {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): zone "${z.id}" has invalid coordinates.`
+      );
+    }
+    if (
+      typeof z.developmentProximityScore !== 'number' ||
+      !Number.isFinite(z.developmentProximityScore) ||
+      z.developmentProximityScore < 0 ||
+      z.developmentProximityScore > 100
+    ) {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): zone "${z.id}" has invalid developmentProximityScore.`
+      );
+    }
+    if (!Array.isArray(z.monthlySeries) || z.monthlySeries.length < 12) {
+      throw new ZoneDataError(
+        `Invalid zone dataset (${sourceLabel}): zone "${z.id}" must contain at least 12 monthlySeries points.`
+      );
+    }
+
+    for (let j = 0; j < z.monthlySeries.length; j += 1) {
+      const pt = z.monthlySeries[j] as Record<string, unknown>;
+      if (
+        !pt ||
+        typeof pt !== 'object' ||
+        typeof pt.date !== 'string' ||
+        !/^\d{4}-\d{2}$/.test(pt.date) ||
+        typeof pt.ndvi !== 'number' ||
+        !Number.isFinite(pt.ndvi) ||
+        typeof pt.ndmi !== 'number' ||
+        !Number.isFinite(pt.ndmi) ||
+        typeof pt.redEdge !== 'number' ||
+        !Number.isFinite(pt.redEdge)
+      ) {
+        throw new ZoneDataError(
+          `Invalid zone dataset (${sourceLabel}): zone "${z.id}" has invalid monthlySeries point at index ${j}.`
+        );
+      }
+    }
+
+    seenIds.add(z.id);
+    validated.push(z as unknown as MangroveZone);
+  }
+
+  return validated;
+}
+
 export function loadZonesFile(filePath: string): MangroveZone[] {
-  return readJsonArrayFile<MangroveZone>(filePath).filter(
-    (z): z is MangroveZone =>
-      Boolean(z) &&
-      typeof z.id === 'string' &&
-      typeof z.name === 'string' &&
-      typeof z.nameAr === 'string' &&
-      typeof z.lat === 'number' &&
-      typeof z.lng === 'number' &&
-      typeof z.developmentProximityScore === 'number' &&
-      Array.isArray(z.monthlySeries)
-  );
+  if (!fs.existsSync(filePath)) {
+    throw new ZoneDataError(
+      `Missing required demonstration zone dataset at "${filePath}". Ensure src/data/zones.json is present and not excluded by .gitignore.`
+    );
+  }
+  let rawText = '';
+  try {
+    rawText = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new ZoneDataError(
+      `Unable to read demonstration zone dataset at "${filePath}": ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new ZoneDataError(
+      `Malformed JSON in demonstration zone dataset at "${filePath}": ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  return validateZonesData(parsed, path.basename(filePath));
 }
 
 function writeJsonArrayFile<T>(filePath: string, items: T[]): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(items, null, 2), 'utf8');
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(items, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tempPath, filePath);
 }
 
@@ -97,14 +223,81 @@ export function normalizeReportRecord(report: MangroveReport): MangroveReport {
       )
     : [];
 
+  const assessmentSource: AssessmentSource =
+    report.assessmentSource === 'gemini' || report.assessmentSource === 'fallback'
+      ? report.assessmentSource
+      : report.usedFallback
+      ? 'fallback'
+      : 'gemini';
+
   return {
     ...report,
     verificationStatus: resolveVerificationStatus(report),
+    verifiedBy: typeof report.verifiedBy === 'string' ? report.verifiedBy : null,
+    verifiedAt: typeof report.verifiedAt === 'string' ? report.verifiedAt : null,
     status: resolveReportStatus({ status: report.status, responders }),
     responders,
     clearedBy: typeof report.clearedBy === 'string' ? report.clearedBy : null,
     clearedAt: typeof report.clearedAt === 'string' ? report.clearedAt : null,
     clearNote: typeof report.clearNote === 'string' ? report.clearNote : null,
+    assessmentSource,
+    usedFallback: assessmentSource === 'fallback',
+  };
+}
+
+export function toPublicReport(report: MangroveReport): MangroveReport {
+  const normalized = normalizeReportRecord(report);
+  const matchedZone = normalized.zoneId
+    ? AL_DHAFRA_ZONE_LOCATIONS.find((z) => z.id === normalized.zoneId)
+    : undefined;
+
+  const hasCoordinates =
+    typeof normalized.location.lat === 'number' &&
+    typeof normalized.location.lng === 'number';
+  const rawLabel = normalized.location.label.trim();
+  const labelLooksLikeCoords = RAW_COORDS_LABEL_RE.test(rawLabel);
+
+  const publicLocation: ReportLocation = {
+    label: labelLooksLikeCoords
+      ? matchedZone?.name ?? 'Al Dhafra (approximate area withheld)'
+      : rawLabel || matchedZone?.name || 'Al Dhafra',
+  };
+
+  // Strip any appended visitor note from fallback summary if present in legacy records
+  let safeSummary = normalized.assessment.summary;
+  if (normalized.note) {
+    safeSummary = safeSummary
+      .replace(/\s*(?:Reporter note|ملاحظة المُبلّغ):\s*[\s\S]*$/u, '')
+      .trim();
+  }
+
+  return {
+    id: normalized.id,
+    issueType: normalized.issueType,
+    photoDataUrl: '',
+    photoRedacted: true,
+    note: '',
+    noteRedacted: Boolean(normalized.note),
+    location: publicLocation,
+    coordinatesRedacted: hasCoordinates || labelLooksLikeCoords,
+    zoneId: normalized.zoneId ?? null,
+    verificationStatus: normalized.verificationStatus ?? 'unverified',
+    verifiedBy: null,
+    verifiedAt: null,
+    status: normalized.status ?? 'open',
+    responders: [],
+    responderCount: normalized.responders?.length ?? 0,
+    clearedBy: null,
+    clearedAt: normalized.clearedAt ?? null,
+    clearNote: null,
+    isSample: Boolean(normalized.isSample),
+    createdAt: normalized.createdAt,
+    assessment: {
+      ...normalized.assessment,
+      summary: safeSummary || normalized.assessment.summary,
+    },
+    assessmentSource: normalized.assessmentSource,
+    usedFallback: normalized.usedFallback,
   };
 }
 
@@ -192,8 +385,8 @@ export function saveDemoSessionsFile(
       pruned[sid] = record;
     }
   }
-  const tempPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(pruned, null, 2), 'utf8');
+  const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(pruned, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tempPath, filePath);
 }
 
@@ -236,6 +429,7 @@ export async function ensureAdminFromEnv(
     passwordHash: hash,
     salt,
     active: true,
+    tokenVersion: existingAdmin?.tokenVersion ?? 0,
     createdAt: existingAdmin?.createdAt ?? new Date().toISOString(),
   };
 
@@ -246,16 +440,32 @@ export async function ensureAdminFromEnv(
   };
 }
 
+export interface ValidateReportOptions {
+  nowIso?: string;
+  maxPayloadBytes?: number;
+  assessmentSigningSecret?: string;
+  nowMs?: number;
+}
+
 export type ReportPayloadValidationResult =
   | { ok: true; report: MangroveReport }
   | { ok: false; statusCode: 400 | 413; error: string };
 
 export function validateAndBuildNewReport(
   rawBody: unknown,
-  nowIso: string = new Date().toISOString(),
-  maxPayloadBytes: number = MAX_REPORT_PAYLOAD_BYTES
+  nowIsoOrOptions: string | ValidateReportOptions = new Date().toISOString(),
+  maxPayloadBytesArg: number = MAX_REPORT_PAYLOAD_BYTES
 ): ReportPayloadValidationResult {
-  if (!rawBody || typeof rawBody !== 'object') {
+  const opts: ValidateReportOptions =
+    typeof nowIsoOrOptions === 'string'
+      ? { nowIso: nowIsoOrOptions, maxPayloadBytes: maxPayloadBytesArg }
+      : nowIsoOrOptions;
+
+  const nowIso = opts.nowIso ?? new Date().toISOString();
+  const maxPayloadBytes = opts.maxPayloadBytes ?? MAX_REPORT_PAYLOAD_BYTES;
+  const nowMs = opts.nowMs ?? Date.now();
+
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
     return { ok: false, statusCode: 400, error: 'Invalid report payload.' };
   }
 
@@ -275,68 +485,98 @@ export function validateAndBuildNewReport(
     return { ok: false, statusCode: 400, error: 'Invalid issue type.' };
   }
 
-  const photoDataUrl =
-    typeof body.photoDataUrl === 'string' ? body.photoDataUrl.trim() : '';
-  if (!photoDataUrl) {
-    return { ok: false, statusCode: 400, error: 'Photo is required.' };
-  }
-  if (Buffer.byteLength(photoDataUrl, 'utf8') > maxPayloadBytes) {
-    return { ok: false, statusCode: 413, error: 'Photo payload exceeds 1.5 MB limit.' };
-  }
-  if (!/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(photoDataUrl)) {
-    return { ok: false, statusCode: 400, error: 'Photo must be a valid compressed base64 image.' };
+  const validatedImage = validateImageDataUrl(body.photoDataUrl, maxPayloadBytes);
+  if (!validatedImage.ok) {
+    return {
+      ok: false,
+      statusCode: validatedImage.statusCode,
+      error: validatedImage.error,
+    };
   }
 
+  if (body.note !== undefined && typeof body.note !== 'string') {
+    return { ok: false, statusCode: 400, error: 'Note must be text.' };
+  }
   const note = typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '';
 
+  const language: Language =
+    body.language === 'ar' ? 'ar' : body.language === 'en' || body.language === undefined ? 'en' : 'en';
+  if (body.language !== undefined && body.language !== 'en' && body.language !== 'ar') {
+    return { ok: false, statusCode: 400, error: 'Invalid language code.' };
+  }
+
   const rawLoc = body.location;
-  if (!rawLoc || typeof rawLoc !== 'object') {
+  if (!rawLoc || typeof rawLoc !== 'object' || Array.isArray(rawLoc)) {
     return { ok: false, statusCode: 400, error: 'Location is required.' };
   }
   const locObj = rawLoc as Record<string, unknown>;
+  if (locObj.label !== undefined && typeof locObj.label !== 'string') {
+    return { ok: false, statusCode: 400, error: 'Location label must be text.' };
+  }
   const label = typeof locObj.label === 'string' ? locObj.label.trim().slice(0, 200) : '';
-  const hasLat = typeof locObj.lat === 'number' && Number.isFinite(locObj.lat);
-  const hasLng = typeof locObj.lng === 'number' && Number.isFinite(locObj.lng);
 
-  if (hasLat && (Number(locObj.lat) < -90 || Number(locObj.lat) > 90)) {
-    return { ok: false, statusCode: 400, error: 'Invalid latitude.' };
+  const latProvided = locObj.lat !== undefined && locObj.lat !== null;
+  const lngProvided = locObj.lng !== undefined && locObj.lng !== null;
+  if (latProvided !== lngProvided) {
+    return { ok: false, statusCode: 400, error: 'Both latitude and longitude must be provided together.' };
   }
-  if (hasLng && (Number(locObj.lng) < -180 || Number(locObj.lng) > 180)) {
-    return { ok: false, statusCode: 400, error: 'Invalid longitude.' };
+
+  let lat: number | undefined;
+  let lng: number | undefined;
+  if (latProvided && lngProvided) {
+    if (
+      typeof locObj.lat !== 'number' ||
+      !Number.isFinite(locObj.lat) ||
+      locObj.lat < -90 ||
+      locObj.lat > 90
+    ) {
+      return { ok: false, statusCode: 400, error: 'Invalid latitude.' };
+    }
+    if (
+      typeof locObj.lng !== 'number' ||
+      !Number.isFinite(locObj.lng) ||
+      locObj.lng < -180 ||
+      locObj.lng > 180
+    ) {
+      return { ok: false, statusCode: 400, error: 'Invalid longitude.' };
+    }
+    lat = Number(locObj.lat.toFixed(6));
+    lng = Number(locObj.lng.toFixed(6));
   }
-  if (!label && !(hasLat && hasLng)) {
+
+  if (!label && (lat === undefined || lng === undefined)) {
     return { ok: false, statusCode: 400, error: 'Location label or coordinates required.' };
   }
 
   const location: ReportLocation = {
-    label:
-      label ||
-      `${Number(locObj.lat).toFixed(5)}, ${Number(locObj.lng).toFixed(5)}`,
-    ...(hasLat && hasLng ? { lat: Number(locObj.lat), lng: Number(locObj.lng) } : {}),
+    label: label || `${lat!.toFixed(5)}, ${lng!.toFixed(5)}`,
+    ...(lat !== undefined && lng !== undefined ? { lat, lng } : {}),
   };
 
-  const rawAssessment = body.assessment;
-  if (!rawAssessment || typeof rawAssessment !== 'object') {
-    return { ok: false, statusCode: 400, error: 'Assessment is required.' };
-  }
-  const assessObj = rawAssessment as Record<string, unknown>;
-  const issue = typeof assessObj.issue === 'string' ? assessObj.issue.trim().slice(0, 120) : '';
-  const summary =
-    typeof assessObj.summary === 'string' ? assessObj.summary.trim().slice(0, 600) : '';
-  const suggestedAction =
-    typeof assessObj.suggestedAction === 'string'
-      ? assessObj.suggestedAction.trim().slice(0, 400)
-      : '';
-  const severity = assessObj.severity;
+  // Never trust client-supplied assessment, severity, or usedFallback fields.
+  // Only accept an AI assessment cryptographically signed by this server for this exact issueType and photo bytes.
+  let assessment: AiAssessment;
+  let assessmentSource: AssessmentSource;
 
-  if (
-    !issue ||
-    !summary ||
-    !suggestedAction ||
-    typeof severity !== 'string' ||
-    !ALLOWED_SEVERITIES.has(severity as Severity)
-  ) {
-    return { ok: false, statusCode: 400, error: 'Incomplete assessment payload.' };
+  const verifiedAi = opts.assessmentSigningSecret
+    ? verifyAssessmentToken(
+        body.assessmentToken,
+        opts.assessmentSigningSecret,
+        {
+          issueType: issueType as IssueType,
+          photoHash: validatedImage.sha256,
+        },
+        nowMs
+      )
+    : null;
+
+  if (verifiedAi) {
+    assessment = verifiedAi;
+    assessmentSource = 'gemini';
+  } else {
+    // Pass empty note so visitor free text stays exclusively in report.note (never echoed into public assessment summary).
+    assessment = buildFallbackAssessment(issueType as IssueType, '', language);
+    assessmentSource = 'fallback';
   }
 
   const nearest = findNearestZone(location);
@@ -344,11 +584,13 @@ export function validateAndBuildNewReport(
   const report: MangroveReport = {
     id: crypto.randomUUID(),
     issueType: issueType as IssueType,
-    photoDataUrl,
+    photoDataUrl: validatedImage.dataUrl,
     note,
     location,
     zoneId: nearest.zone?.id ?? null,
     verificationStatus: 'unverified',
+    verifiedBy: null,
+    verifiedAt: null,
     status: 'open',
     responders: [],
     clearedBy: null,
@@ -356,13 +598,9 @@ export function validateAndBuildNewReport(
     clearNote: null,
     isSample: false,
     createdAt: nowIso,
-    assessment: {
-      issue,
-      severity: severity as Severity,
-      summary,
-      suggestedAction,
-    },
-    usedFallback: Boolean(body.usedFallback),
+    assessment,
+    assessmentSource,
+    usedFallback: assessmentSource === 'fallback',
   };
 
   return { ok: true, report };
@@ -403,17 +641,25 @@ export function toggleReportResponder(
 
 export function setReportVerification(
   report: MangroveReport,
-  status: unknown
+  status: unknown,
+  staffUser?: Pick<PublicUser, 'displayName'>,
+  nowIso: string = new Date().toISOString()
 ): { ok: true; report: MangroveReport } | { ok: false; error: string } {
   if (typeof status !== 'string' || !ALLOWED_VERIFICATIONS.has(status as VerificationStatus)) {
     return { ok: false, error: 'Invalid verification status.' };
   }
   const normalized = normalizeReportRecord(report);
+  const nextStatus = status as VerificationStatus;
   return {
     ok: true,
     report: {
       ...normalized,
-      verificationStatus: status as VerificationStatus,
+      verificationStatus: nextStatus,
+      verifiedBy:
+        nextStatus === 'unverified'
+          ? null
+          : staffUser?.displayName ?? normalized.verifiedBy ?? null,
+      verifiedAt: nextStatus === 'unverified' ? null : nowIso,
     },
   };
 }

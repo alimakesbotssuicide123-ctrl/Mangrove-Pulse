@@ -15,6 +15,8 @@ export type ReportStatus = 'open' | 'responding' | 'cleared';
 
 export type UserRole = 'staff' | 'admin';
 
+export type AssessmentSource = 'gemini' | 'fallback';
+
 export interface ReportResponder {
   staffId: string;
   staffName: string;
@@ -33,6 +35,7 @@ export interface PublicUser {
 export interface StoredUser extends PublicUser {
   passwordHash: string;
   salt: string;
+  tokenVersion?: number;
 }
 
 export type ZoneRiskFactorKey =
@@ -63,15 +66,22 @@ export interface MangroveReport {
   location: ReportLocation;
   zoneId?: string | null;
   verificationStatus?: VerificationStatus;
+  verifiedBy?: string | null;
+  verifiedAt?: string | null;
   status?: ReportStatus;
   responders?: ReportResponder[];
+  responderCount?: number;
   clearedBy?: string | null;
   clearedAt?: string | null;
   clearNote?: string | null;
   isSample?: boolean;
   createdAt: string;
   assessment: AiAssessment;
+  assessmentSource?: AssessmentSource;
   usedFallback: boolean;
+  coordinatesRedacted?: boolean;
+  noteRedacted?: boolean;
+  photoRedacted?: boolean;
 }
 
 export interface ZoneMonthlyPoint {

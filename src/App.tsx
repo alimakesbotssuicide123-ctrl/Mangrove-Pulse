@@ -268,6 +268,7 @@ export default function App() {
     if (tokenToInvalidate) {
       void fetch('/api/logout', {
         method: 'POST',
+        keepalive: true,
         headers: { Authorization: `Bearer ${tokenToInvalidate}` },
       }).catch(() => {
         // Ignore network errors during logout cleanup
@@ -454,15 +455,17 @@ export default function App() {
     setIsAnalyzing(true);
     setSaveError(null);
     setScreen('result');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'instant' });
 
     const fallback = buildFallbackAssessment(
       payload.issueType,
-      payload.note,
+      '',
       language
     );
 
     let assessment: AiAssessment = fallback;
+    let assessmentSource: 'gemini' | 'fallback' = 'fallback';
+    let assessmentToken: string | undefined;
     let usedFallback = false;
 
     const controller = new AbortController();
@@ -484,21 +487,29 @@ export default function App() {
 
       if (!response.ok) {
         usedFallback = true;
+        assessmentSource = 'fallback';
       } else {
-        const data = (await response.json()) as unknown;
+        const data = (await response.json()) as Record<string, unknown>;
         const normalized = normalizeAiAssessment(
           data,
           fallback.issue,
           fallback.severity
         );
-        if (normalized) {
+        if (normalized && data.assessmentSource === 'gemini') {
           assessment = normalized;
+          assessmentSource = 'gemini';
+          usedFallback = false;
+          if (typeof data.assessmentToken === 'string') {
+            assessmentToken = data.assessmentToken;
+          }
         } else {
           usedFallback = true;
+          assessmentSource = 'fallback';
         }
       }
     } catch {
       usedFallback = true;
+      assessmentSource = 'fallback';
     } finally {
       window.clearTimeout(timeoutId);
     }
@@ -516,20 +527,24 @@ export default function App() {
       responders: [],
       createdAt: new Date().toISOString(),
       assessment,
+      assessmentSource,
       usedFallback,
     };
 
     try {
       const saveRes = await fetch('/api/reports', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           issueType: payload.issueType,
           photoDataUrl: payload.photoDataUrl,
           note: payload.note,
           location: payload.location,
-          assessment,
-          usedFallback,
+          language,
+          ...(assessmentToken ? { assessmentToken } : {}),
         }),
       });
 
@@ -544,8 +559,18 @@ export default function App() {
         setLatestReport(localPreviewReport);
       } else {
         const savedData = (await saveRes.json()) as { report: MangroveReport };
-        setReports((prev) => [savedData.report, ...prev]);
-        setLatestReport(savedData.report);
+        const serverReport = savedData.report;
+        setReports((prev) => [serverReport, ...prev]);
+        // Keep the submitter's own photo/location/note in local confirmation view while trusting all server-authoritative assessment & status fields.
+        setLatestReport({
+          ...serverReport,
+          photoDataUrl: payload.photoDataUrl,
+          photoRedacted: false,
+          note: payload.note,
+          noteRedacted: false,
+          location: payload.location,
+          coordinatesRedacted: false,
+        });
       }
     } catch {
       setSaveError('generic');

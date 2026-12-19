@@ -15,37 +15,49 @@ import {
   delay,
   extractBearerToken,
   hashPassword,
+  signAssessmentToken,
   signAuthToken,
   verifyAuthToken,
   verifyPassword,
   type AuthTokenPayload,
 } from './src/server/auth.ts';
+import { validateBase64Image } from './src/server/imageValidation.ts';
+import { createPulseStore, type PulseStore } from './src/server/storage.ts';
 import {
   clearDemoReportsFromList,
   clearReportRecord,
   ensureAdminFromEnv,
   loadDemoReportsIntoList,
-  loadDemoSessionsFile,
-  loadReportsFile,
-  loadUsersFile,
   loadZonesFile,
   reopenReportRecord,
   sanitizeUser,
-  saveDemoSessionsFile,
-  saveReportsFile,
-  saveUsersFile,
   setReportVerification,
   toggleReportResponder,
+  toPublicReport,
   validateAndBuildNewReport,
-  type DemoSessionRecord,
+  ZoneDataError,
 } from './src/server/store.ts';
 import type {
+  AiAssessment,
   IssueType,
   Language,
   MangroveReport,
+  MangroveZone,
   StoredUser,
   UserRole,
 } from './src/types/report.ts';
+
+type ReportActionOutcome =
+  | { status: 200; report: MangroveReport }
+  | { status: 400 | 404; error: string };
+
+type UserCreateOutcome =
+  | { status: 201; user: StoredUser }
+  | { status: 409; error: string };
+
+type UserPatchOutcome =
+  | { status: 200; user: StoredUser }
+  | { status: 400 | 404; error: string };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,12 +72,29 @@ const ALLOWED_ISSUE_TYPES = new Set<IssueType>([
 
 export interface ServerOptions {
   dataDir?: string;
+  zonesFile?: string;
+  store?: PulseStore;
   env?: Record<string, string | undefined>;
   skipVite?: boolean;
   failedLoginDelayMs?: number;
+  reportRateLimit?: { maxRequests: number; windowMs: number };
+  analyzeRateLimit?: { maxRequests: number; windowMs: number };
+  explainRateLimit?: { maxRequests: number; windowMs: number };
+  loginRateLimit?: { maxRequests: number; windowMs: number };
+  analyzeTimeoutMs?: number;
+  geminiAnalyzeOverride?: (input: {
+    imageBase64: string;
+    mimeType: string;
+    issueType: IssueType;
+    note: string;
+    language: Language;
+  }) => Promise<AiAssessment | null>;
 }
 
-function getGeminiClient(env: Record<string, string | undefined>): GoogleGenAI | null {
+function getGeminiClient(
+  env: Record<string, string | undefined>,
+  timeoutMs: number
+): GoogleGenAI | null {
   const apiKey = env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
@@ -73,16 +102,23 @@ function getGeminiClient(env: Record<string, string | undefined>): GoogleGenAI |
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 10000,
+      timeout: timeoutMs,
       headers: { 'User-Agent': 'aistudio-build' },
     },
   });
 }
 
+class TimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error('AI request timed out'));
+      reject(new TimeoutError('AI request timed out'));
     }, ms);
     promise.then(
       (value) => {
@@ -97,36 +133,102 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+function getSafeErrorSummary(err: unknown): string {
+  if (err instanceof Error) {
+    return `${err.name}: ${err.message.slice(0, 200)}`;
+  }
+  return 'Unknown error';
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isValidRecordId(id: string): boolean {
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(id);
+}
+
 export async function createApp(options: ServerOptions = {}) {
   const env = options.env ?? process.env;
-  const dataDir = options.dataDir ?? path.resolve(__dirname, 'data');
+  const defaultDataDir = options.dataDir ?? path.resolve(__dirname, 'data');
+  const store = options.store ?? createPulseStore(defaultDataDir, env);
   const failedLoginDelayMs = options.failedLoginDelayMs ?? 1000;
-  const reportsFile = path.join(dataDir, 'reports.json');
-  const usersFile = path.join(dataDir, 'users.json');
-  const demoSessionsFile = path.join(dataDir, 'demo-sessions.json');
-  const zonesFile = path.resolve(__dirname, 'src/data/zones.json');
+  const analyzeTimeoutMs = options.analyzeTimeoutMs ?? 12_000;
+  const zonesFile = options.zonesFile ?? path.resolve(__dirname, 'src/data/zones.json');
 
-  let reports: MangroveReport[] = loadReportsFile(reportsFile);
-  let users: StoredUser[] = loadUsersFile(usersFile);
-  let demoSessions: Record<string, DemoSessionRecord> = loadDemoSessionsFile(demoSessionsFile);
-  const simulatedZones = loadZonesFile(zonesFile);
+  // Phase 1: Strictly load and validate demonstration zones; never silently return [].
+  let simulatedZones: MangroveZone[] = [];
+  let zonesLoadError: string | null = null;
+  try {
+    simulatedZones = loadZonesFile(zonesFile);
+  } catch (err) {
+    zonesLoadError =
+      err instanceof ZoneDataError
+        ? err.message
+        : `Failed to load demonstration zone dataset: ${getSafeErrorSummary(err)}`;
+    console.error(`[Mangrove Pulse Zones] ${zonesLoadError}`);
+  }
+
+  // Phase 6: Warn loudly in production when using local JSON file persistence.
+  if (env.NODE_ENV === 'production' && !store.metadata.durableForMultiInstance) {
+    console.warn(
+      '[Mangrove Pulse Storage] WARNING: Local JSON file storage is active in production. Data is NOT durable across container restarts or multi-instance scaling. Configure a persistent database adapter before production deployment.'
+    );
+  }
+
+  let users: StoredUser[] = await store.getUsers();
+  let demoSessions = await store.getDemoSessions();
+  let revokedSessions = await store.getRevokedSessions();
 
   const bootstrap = await ensureAdminFromEnv(users, env);
   const loginEnabled = bootstrap.loginEnabled;
   const tokenSecret = bootstrap.tokenSecret;
   users = bootstrap.users;
 
+  // Separate ephemeral secret strictly for signing AI assessment tokens when TOKEN_SECRET is unset.
+  // Never used for staff/admin login tokens (login stays disabled when env vars are missing).
+  const assessmentSigningSecret =
+    tokenSecret || crypto.randomBytes(32).toString('hex');
+
   if (!loginEnabled) {
     console.warn(`[Mangrove Pulse Auth] ${bootstrap.warning}`);
   } else {
-    saveUsersFile(usersFile, users);
+    await store.saveUsers(users);
   }
 
-  const reportRateLimiter = createIpRateLimiter(5, 10 * 60 * 1000);
+  const reportRateLimiter = createIpRateLimiter(
+    options.reportRateLimit?.maxRequests ?? 5,
+    options.reportRateLimit?.windowMs ?? 10 * 60 * 1000
+  );
+  const analyzeRateLimiter = createIpRateLimiter(
+    options.analyzeRateLimit?.maxRequests ?? 10,
+    options.analyzeRateLimit?.windowMs ?? 10 * 60 * 1000
+  );
+  const explainRateLimiter = createIpRateLimiter(
+    options.explainRateLimit?.maxRequests ?? 20,
+    options.explainRateLimit?.windowMs ?? 10 * 60 * 1000
+  );
+  const loginRateLimiter = createIpRateLimiter(
+    options.loginRateLimit?.maxRequests ?? 20,
+    options.loginRateLimit?.windowMs ?? 15 * 60 * 1000
+  );
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '4mb' }));
+
+  // Baseline security headers
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self)');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '2mb' }));
 
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
     if (
@@ -136,6 +238,14 @@ export async function createApp(options: ServerOptions = {}) {
       (err as { type?: string }).type === 'entity.too.large'
     ) {
       res.status(413).json({ error: 'Payload exceeds size limit.' });
+      return;
+    }
+    if (
+      err instanceof SyntaxError &&
+      typeof err === 'object' &&
+      'body' in err
+    ) {
+      res.status(400).json({ error: 'Invalid JSON payload.' });
       return;
     }
     next(err);
@@ -151,12 +261,26 @@ export async function createApp(options: ServerOptions = {}) {
     if (!token) {
       return null;
     }
-    const payload = verifyAuthToken(token, tokenSecret);
+    const nowMs = Date.now();
+    const payload = verifyAuthToken(token, tokenSecret, nowMs);
     if (!payload) {
       return null;
     }
+    // Phase 4: Check persistent revocation list
+    const revokedExp = revokedSessions[payload.sid];
+    if (typeof revokedExp === 'number' && revokedExp > nowMs) {
+      return null;
+    }
+    // Check user exists, is active, and token version matches (invalidates pre-disable / pre-reset tokens)
     const user = users.find((u) => u.id === payload.sub && u.active);
     if (!user) {
+      return null;
+    }
+    const expectedTv =
+      typeof user.tokenVersion === 'number' && Number.isInteger(user.tokenVersion)
+        ? user.tokenVersion
+        : 0;
+    if (payload.tv !== expectedTv) {
       return null;
     }
     return { user, payload };
@@ -197,6 +321,11 @@ export async function createApp(options: ServerOptions = {}) {
     next();
   }
 
+  function handleStorageError(res: Response, context: string, err: unknown) {
+    console.error(`[Mangrove Pulse Storage] Error in ${context}:`, getSafeErrorSummary(err));
+    res.status(500).json({ error: 'Server storage error. Please try again later.' });
+  }
+
   app.get('/api/auth/me', (req, res) => {
     const auth = authenticateSession(req);
     const demoEnabled = auth
@@ -210,6 +339,15 @@ export async function createApp(options: ServerOptions = {}) {
   });
 
   app.post('/api/login', async (req, res) => {
+    const rate = loginRateLimiter.checkAndRecord(getClientIp(req));
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Too many login attempts. Please try again later.',
+      });
+      return;
+    }
+
     if (!loginEnabled || !tokenSecret) {
       await delay(failedLoginDelayMs);
       res.status(503).json({
@@ -224,7 +362,7 @@ export async function createApp(options: ServerOptions = {}) {
       typeof body?.username === 'string' ? body.username.trim().toLowerCase() : '';
     const password = typeof body?.password === 'string' ? body.password : '';
 
-    if (!username || !password) {
+    if (!username || !password || username.length > 80 || password.length > 128) {
       await delay(failedLoginDelayMs);
       res.status(401).json({ error: 'Invalid credentials.' });
       return;
@@ -245,7 +383,12 @@ export async function createApp(options: ServerOptions = {}) {
     }
 
     const token = signAuthToken(
-      { id: user.id, username: user.username, role: user.role },
+      {
+        id: user.id,
+        username: user.username,
+        role: user.role,
+        tokenVersion: user.tokenVersion ?? 0,
+      },
       tokenSecret
     );
     res.json({
@@ -255,31 +398,82 @@ export async function createApp(options: ServerOptions = {}) {
     });
   });
 
-  app.post('/api/logout', (req, res) => {
+  app.post('/api/logout', async (req, res) => {
     const auth = authenticateSession(req);
-    if (auth && demoSessions[auth.payload.sid]) {
-      const nextSessions = { ...demoSessions };
-      delete nextSessions[auth.payload.sid];
-      demoSessions = nextSessions;
-      saveDemoSessionsFile(demoSessionsFile, demoSessions);
+    if (!auth) {
+      res.json({ ok: true });
+      return;
     }
-    res.json({ ok: true });
+
+    try {
+      const { sid, exp } = auth.payload;
+      await store.mutateRevokedSessions((current) => ({
+        next: { ...current, [sid]: exp },
+        result: undefined,
+      }));
+      revokedSessions = { ...revokedSessions, [sid]: exp };
+
+      if (demoSessions[sid]) {
+        await store.mutateDemoSessions((current) => {
+          const next = { ...current };
+          delete next[sid];
+          return { next, result: undefined };
+        });
+        const nextMemDemo = { ...demoSessions };
+        delete nextMemDemo[sid];
+        demoSessions = nextMemDemo;
+      }
+
+      res.json({ ok: true });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/logout', err);
+    }
   });
 
-  app.get('/api/reports', (req, res) => {
-    const auth = authenticateSession(req);
-    const includeSamples = Boolean(
-      auth && isDemoEnabledForSession(auth.user, auth.payload)
-    );
-    const visibleReports = includeSamples
-      ? reports
-      : reports.filter((r) => !r.isSample && !r.id.startsWith('sample-'));
-    res.json({ reports: visibleReports });
+  app.get('/api/reports', async (req, res) => {
+    try {
+      const auth = authenticateSession(req);
+      const isStaff = Boolean(auth);
+      const includeSamples = Boolean(
+        auth && isDemoEnabledForSession(auth.user, auth.payload)
+      );
+
+      const allReports = await store.getReports();
+      const filtered = includeSamples
+        ? allReports
+        : allReports.filter((r) => !r.isSample && !r.id.startsWith('sample-'));
+
+      // Phase 5: Redact precise GPS coordinates, visitor notes, raw photos, and private staff fields for public callers
+      const visibleReports = isStaff
+        ? filtered
+        : filtered.map((r) => toPublicReport(r));
+
+      res.json({ reports: visibleReports });
+    } catch (err) {
+      handleStorageError(res, 'GET /api/reports', err);
+    }
   });
 
-  app.post('/api/reports', (req, res) => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const rate = reportRateLimiter.checkAndRecord(clientIp);
+  app.get('/api/reports/:id/photo', requireRole('staff'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
+      return;
+    }
+    try {
+      const allReports = await store.getReports();
+      const found = allReports.find((r) => r.id === req.params.id);
+      if (!found) {
+        res.status(404).json({ error: 'Report not found.' });
+        return;
+      }
+      res.json({ photoDataUrl: found.photoDataUrl });
+    } catch (err) {
+      handleStorageError(res, 'GET /api/reports/:id/photo', err);
+    }
+  });
+
+  app.post('/api/reports', async (req, res) => {
+    const rate = reportRateLimiter.checkAndRecord(getClientIp(req));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSeconds));
       res.status(429).json({
@@ -288,103 +482,163 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
 
-    const result = validateAndBuildNewReport(req.body);
+    const result = validateAndBuildNewReport(req.body, {
+      assessmentSigningSecret,
+    });
     if (!result.ok) {
       res.status(result.statusCode).json({ error: result.error });
       return;
     }
 
-    reports = [result.report, ...reports];
-    saveReportsFile(reportsFile, reports);
-    res.status(201).json({ report: result.report });
+    try {
+      const saved = await store.mutateReports((current) => ({
+        next: [result.report, ...current],
+        result: result.report,
+      }));
+      const auth = authenticateSession(req);
+      res.status(201).json({
+        report: auth ? saved : toPublicReport(saved),
+      });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/reports', err);
+    }
   });
 
-  app.post('/api/reports/:id/respond', requireRole('staff'), (req, res) => {
+  app.post('/api/reports/:id/respond', requireRole('staff'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
+      return;
+    }
     const user = res.locals.user as StoredUser;
-    const index = reports.findIndex((r) => r.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Report not found.' });
-      return;
-    }
+    try {
+      const actionResult = await store.mutateReports<ReportActionOutcome>((current) => {
+        const index = current.findIndex((r) => r.id === req.params.id);
+        if (index === -1) {
+          return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        const outcome = toggleReportResponder(current[index], user);
+        if (!outcome.ok) {
+          return { next: current, result: { status: 400 as const, error: outcome.error } };
+        }
+        const next = [
+          ...current.slice(0, index),
+          outcome.report,
+          ...current.slice(index + 1),
+        ];
+        return { next, result: { status: 200 as const, report: outcome.report } };
+      });
 
-    const outcome = toggleReportResponder(reports[index], user);
-    if (!outcome.ok) {
-      res.status(400).json({ error: outcome.error });
-      return;
+      if (actionResult.status !== 200) {
+        res.status(actionResult.status).json({ error: actionResult.error });
+        return;
+      }
+      res.json({ report: actionResult.report });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/reports/:id/respond', err);
     }
-
-    reports = [
-      ...reports.slice(0, index),
-      outcome.report,
-      ...reports.slice(index + 1),
-    ];
-    saveReportsFile(reportsFile, reports);
-    res.json({ report: outcome.report });
   });
 
-  app.post('/api/reports/:id/verification', requireRole('staff'), (req, res) => {
-    const index = reports.findIndex((r) => r.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Report not found.' });
+  app.post('/api/reports/:id/verification', requireRole('staff'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
       return;
     }
-
+    const user = res.locals.user as StoredUser;
     const body = req.body as { status?: unknown; verificationStatus?: unknown };
     const statusValue = body?.status ?? body?.verificationStatus;
-    const outcome = setReportVerification(reports[index], statusValue);
-    if (!outcome.ok) {
-      res.status(400).json({ error: outcome.error });
-      return;
-    }
 
-    reports = [
-      ...reports.slice(0, index),
-      outcome.report,
-      ...reports.slice(index + 1),
-    ];
-    saveReportsFile(reportsFile, reports);
-    res.json({ report: outcome.report });
+    try {
+      const actionResult = await store.mutateReports<ReportActionOutcome>((current) => {
+        const index = current.findIndex((r) => r.id === req.params.id);
+        if (index === -1) {
+          return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        const outcome = setReportVerification(current[index], statusValue, user);
+        if (!outcome.ok) {
+          return { next: current, result: { status: 400 as const, error: outcome.error } };
+        }
+        const next = [
+          ...current.slice(0, index),
+          outcome.report,
+          ...current.slice(index + 1),
+        ];
+        return { next, result: { status: 200 as const, report: outcome.report } };
+      });
+
+      if (actionResult.status !== 200) {
+        res.status(actionResult.status).json({ error: actionResult.error });
+        return;
+      }
+      res.json({ report: actionResult.report });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/reports/:id/verification', err);
+    }
   });
 
-  app.post('/api/reports/:id/clear', requireRole('staff'), (req, res) => {
+  app.post('/api/reports/:id/clear', requireRole('staff'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
+      return;
+    }
     const user = res.locals.user as StoredUser;
-    const index = reports.findIndex((r) => r.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Report not found.' });
-      return;
-    }
-
     const body = req.body as { note?: unknown };
-    const outcome = clearReportRecord(reports[index], user, body?.note);
-    if (!outcome.ok) {
-      res.status(400).json({ error: outcome.error });
-      return;
-    }
 
-    reports = [
-      ...reports.slice(0, index),
-      outcome.report,
-      ...reports.slice(index + 1),
-    ];
-    saveReportsFile(reportsFile, reports);
-    res.json({ report: outcome.report });
+    try {
+      const actionResult = await store.mutateReports<ReportActionOutcome>((current) => {
+        const index = current.findIndex((r) => r.id === req.params.id);
+        if (index === -1) {
+          return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        const outcome = clearReportRecord(current[index], user, body?.note);
+        if (!outcome.ok) {
+          return { next: current, result: { status: 400 as const, error: outcome.error } };
+        }
+        const next = [
+          ...current.slice(0, index),
+          outcome.report,
+          ...current.slice(index + 1),
+        ];
+        return { next, result: { status: 200 as const, report: outcome.report } };
+      });
+
+      if (actionResult.status !== 200) {
+        res.status(actionResult.status).json({ error: actionResult.error });
+        return;
+      }
+      res.json({ report: actionResult.report });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/reports/:id/clear', err);
+    }
   });
 
-  app.post('/api/reports/:id/reopen', requireRole('staff'), (req, res) => {
-    const index = reports.findIndex((r) => r.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Report not found.' });
+  app.post('/api/reports/:id/reopen', requireRole('staff'), async (req, res) => {
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid report id.' });
       return;
     }
+    try {
+      const actionResult = await store.mutateReports<ReportActionOutcome>((current) => {
+        const index = current.findIndex((r) => r.id === req.params.id);
+        if (index === -1) {
+          return { next: current, result: { status: 404, error: 'Report not found.' } };
+        }
+        const reopened = reopenReportRecord(current[index]);
+        const next = [
+          ...current.slice(0, index),
+          reopened,
+          ...current.slice(index + 1),
+        ];
+        return { next, result: { status: 200 as const, report: reopened } };
+      });
 
-    const reopened = reopenReportRecord(reports[index]);
-    reports = [
-      ...reports.slice(0, index),
-      reopened,
-      ...reports.slice(index + 1),
-    ];
-    saveReportsFile(reportsFile, reports);
-    res.json({ report: reopened });
+      if (actionResult.status !== 200) {
+        res.status(actionResult.status).json({ error: actionResult.error });
+        return;
+      }
+      res.json({ report: actionResult.report });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/reports/:id/reopen', err);
+    }
   });
 
   app.get('/api/staff', requireRole('admin'), (_req, res) => {
@@ -420,77 +674,134 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
 
-    const duplicate = users.some(
-      (u) => u.username.toLowerCase() === username.toLowerCase()
-    );
-    if (duplicate) {
-      res.status(409).json({ error: 'Username already exists.' });
-      return;
+    try {
+      const { salt, hash } = await hashPassword(password);
+      const result = await store.mutateUsers<UserCreateOutcome>((current) => {
+        const duplicate = current.some(
+          (u) => u.username.toLowerCase() === username.toLowerCase()
+        );
+        if (duplicate) {
+          return {
+            next: current,
+            result: { status: 409, error: 'Username already exists.' },
+          };
+        }
+
+        const newStaff: StoredUser = {
+          id: `staff-${crypto.randomUUID()}`,
+          username,
+          displayName,
+          role: 'staff',
+          passwordHash: hash,
+          salt,
+          active: true,
+          tokenVersion: 0,
+          createdAt: new Date().toISOString(),
+        };
+
+        const next = [...current, newStaff];
+        users = next;
+        return {
+          next,
+          result: { status: 201 as const, user: newStaff },
+        };
+      });
+
+      if (result.status !== 201) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.status(201).json({ user: sanitizeUser(result.user) });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/staff', err);
     }
-
-    const { salt, hash } = await hashPassword(password);
-    const newStaff: StoredUser = {
-      id: `staff-${crypto.randomUUID()}`,
-      username,
-      displayName,
-      role: 'staff',
-      passwordHash: hash,
-      salt,
-      active: true,
-      createdAt: new Date().toISOString(),
-    };
-
-    users = [...users, newStaff];
-    saveUsersFile(usersFile, users);
-    res.status(201).json({ user: sanitizeUser(newStaff) });
   });
 
   app.patch('/api/staff/:id', requireRole('admin'), async (req, res) => {
-    const index = users.findIndex((u) => u.id === req.params.id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Staff user not found.' });
+    if (!isValidRecordId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid staff id.' });
       return;
     }
-
-    const target = users[index];
-    if (target.role === 'admin') {
-      res.status(400).json({ error: 'Admin account cannot be modified here.' });
-      return;
-    }
-
     const body = req.body as {
       active?: unknown;
       password?: unknown;
       displayName?: unknown;
     };
 
-    let nextUser = { ...target };
-
-    if (typeof body?.active === 'boolean') {
-      nextUser.active = body.active;
-    }
-
-    if (typeof body?.displayName === 'string' && body.displayName.trim()) {
-      nextUser.displayName = body.displayName.trim().slice(0, 60);
-    }
-
     if (typeof body?.password === 'string' && body.password.length > 0) {
       if (body.password.length < 6 || body.password.length > 128) {
         res.status(400).json({ error: 'Password must be 6–128 characters.' });
         return;
       }
-      const { salt, hash } = await hashPassword(body.password);
-      nextUser.salt = salt;
-      nextUser.passwordHash = hash;
     }
 
-    users = [
-      ...users.slice(0, index),
-      nextUser,
-      ...users.slice(index + 1),
-    ];
-    saveUsersFile(usersFile, users);
-    res.json({ user: sanitizeUser(nextUser) });
+    try {
+      const hashedPassword =
+        typeof body?.password === 'string' && body.password.length > 0
+          ? await hashPassword(body.password)
+          : null;
+
+      const result = await store.mutateUsers<UserPatchOutcome>((current) => {
+        const index = current.findIndex((u) => u.id === req.params.id);
+        if (index === -1) {
+          return {
+            next: current,
+            result: { status: 404, error: 'Staff user not found.' },
+          };
+        }
+
+        const target = current[index];
+        if (target.role === 'admin') {
+          return {
+            next: current,
+            result: { status: 400 as const, error: 'Admin account cannot be modified here.' },
+          };
+        }
+
+        const nextUser: StoredUser = { ...target };
+        let shouldRevokeTokens = false;
+
+        if (typeof body?.active === 'boolean') {
+          if (body.active === false && target.active) {
+            shouldRevokeTokens = true;
+          }
+          nextUser.active = body.active;
+        }
+
+        if (typeof body?.displayName === 'string' && body.displayName.trim()) {
+          nextUser.displayName = body.displayName.trim().slice(0, 60);
+        }
+
+        if (hashedPassword) {
+          nextUser.salt = hashedPassword.salt;
+          nextUser.passwordHash = hashedPassword.hash;
+          shouldRevokeTokens = true;
+        }
+
+        if (shouldRevokeTokens) {
+          nextUser.tokenVersion = (target.tokenVersion ?? 0) + 1;
+        }
+
+        const next = [
+          ...current.slice(0, index),
+          nextUser,
+          ...current.slice(index + 1),
+        ];
+        users = next;
+        return {
+          next,
+          result: { status: 200 as const, user: nextUser },
+        };
+      });
+
+      if (result.status !== 200) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ user: sanitizeUser(result.user) });
+    } catch (err) {
+      handleStorageError(res, 'PATCH /api/staff/:id', err);
+    }
   });
 
   app.get('/api/demo/mode', requireRole('admin'), (_req, res) => {
@@ -499,7 +810,7 @@ export async function createApp(options: ServerOptions = {}) {
     res.json({ enabled: isDemoEnabledForSession(user, payload) });
   });
 
-  app.post('/api/demo/mode', requireRole('admin'), (req, res) => {
+  app.post('/api/demo/mode', requireRole('admin'), async (req, res) => {
     const payload = res.locals.authPayload as AuthTokenPayload;
     const body = req.body as { enabled?: unknown };
     if (typeof body?.enabled !== 'boolean') {
@@ -507,153 +818,251 @@ export async function createApp(options: ServerOptions = {}) {
       return;
     }
 
-    const nextSessions = { ...demoSessions };
-    if (body.enabled) {
-      nextSessions[payload.sid] = {
-        demoEnabled: true,
-        exp: payload.exp,
-      };
-    } else {
-      delete nextSessions[payload.sid];
+    try {
+      const nextMap = await store.mutateDemoSessions((current) => {
+        const next = { ...current };
+        if (body.enabled) {
+          next[payload.sid] = {
+            demoEnabled: true,
+            exp: payload.exp,
+          };
+        } else {
+          delete next[payload.sid];
+        }
+        return { next, result: next };
+      });
+      demoSessions = nextMap;
+      res.json({ enabled: body.enabled });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/demo/mode', err);
     }
-    demoSessions = nextSessions;
-    saveDemoSessionsFile(demoSessionsFile, demoSessions);
-    res.json({ enabled: body.enabled });
   });
 
   app.get('/api/demo/zones', requireRole('admin'), requireDemoModeEnabled, (_req, res) => {
+    if (zonesLoadError) {
+      res.status(500).json({ error: zonesLoadError });
+      return;
+    }
     res.json({ zones: simulatedZones });
   });
 
-  app.post('/api/demo/load', requireRole('admin'), requireDemoModeEnabled, (req, res) => {
+  app.post('/api/demo/load', requireRole('admin'), requireDemoModeEnabled, async (req, res) => {
     const body = req.body as { language?: unknown };
     const language: Language = body?.language === 'ar' ? 'ar' : 'en';
-    reports = loadDemoReportsIntoList(reports, language);
-    saveReportsFile(reportsFile, reports);
-    res.json({ reports });
-  });
-
-  app.post('/api/demo/clear', requireRole('admin'), requireDemoModeEnabled, (_req, res) => {
-    reports = clearDemoReportsFromList(reports);
-    saveReportsFile(reportsFile, reports);
-    res.json({ reports });
-  });
-
-  app.post('/api/analyze-report', async (req, res) => {
     try {
-      const body = req.body as {
-        imageBase64?: unknown;
-        mimeType?: unknown;
-        issueType?: unknown;
-        note?: unknown;
-        language?: unknown;
-      };
+      const updated = await store.mutateReports((current) => {
+        const next = loadDemoReportsIntoList(current, language);
+        return { next, result: next };
+      });
+      res.json({ reports: updated });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/demo/load', err);
+    }
+  });
 
-      const imageBase64 =
-        typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-      const mimeType =
-        typeof body.mimeType === 'string' && body.mimeType.startsWith('image/')
-          ? body.mimeType
-          : 'image/jpeg';
-      const issueType: IssueType =
-        typeof body.issueType === 'string' &&
-        ALLOWED_ISSUE_TYPES.has(body.issueType as IssueType)
-          ? (body.issueType as IssueType)
-          : 'litter';
-      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '';
-      const language: Language = body.language === 'ar' ? 'ar' : 'en';
+  app.post('/api/demo/clear', requireRole('admin'), requireDemoModeEnabled, async (_req, res) => {
+    try {
+      const updated = await store.mutateReports((current) => {
+        const next = clearDemoReportsFromList(current);
+        return { next, result: next };
+      });
+      res.json({ reports: updated });
+    } catch (err) {
+      handleStorageError(res, 'POST /api/demo/clear', err);
+    }
+  });
 
-      if (!imageBase64) {
-        res.status(400).json({ error: 'Photo data is required.' });
-        return;
-      }
+  // Phase 2: Hardened AI analysis endpoint with rate limiting, strict MIME & magic-byte validation, timeout, and signed assessment envelope
+  app.post('/api/analyze-report', async (req, res) => {
+    const rate = analyzeRateLimiter.checkAndRecord(getClientIp(req));
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Rate limit exceeded for AI analysis. Please wait before trying again.',
+      });
+      return;
+    }
 
-      const ai = getGeminiClient(env);
-      if (!ai) {
-        res.status(503).json({ error: 'Gemini API is not configured.' });
-        return;
-      }
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
 
-      const targetLanguageName = language === 'ar' ? 'Arabic' : 'English';
-      const systemInstruction = [
-        'You are an environmental field triage assistant for Mangrove Watch in Al Dhafra, Abu Dhabi, UAE.',
-        'Inspect the submitted coastal photo and optional visitor note.',
-        `Write "issue", "summary", and "suggestedAction" strictly in ${targetLanguageName}.`,
-        'Keep "summary" to 1-2 clear, practical sentences and "suggestedAction" to 1 concrete, safe next step for visitors or local responders.',
-        'Keep "severity" strictly one of "low", "medium", or "high" (always lowercase English enum).',
-        'Return strict JSON only matching {"issue":"","severity":"low|medium|high","summary":"","suggestedAction":""}.',
-      ].join(' ');
+    const reqBody = body as {
+      imageBase64?: unknown;
+      mimeType?: unknown;
+      issueType?: unknown;
+      note?: unknown;
+      language?: unknown;
+    };
 
-      const userPrompt = [
-        `Selected category: ${issueType}.`,
-        note ? `Visitor note: ${note}` : 'No additional visitor note provided.',
-        `Respond in ${targetLanguageName} with strict JSON only.`,
-      ].join('\n');
+    if (typeof reqBody.issueType !== 'string' || !ALLOWED_ISSUE_TYPES.has(reqBody.issueType as IssueType)) {
+      res.status(400).json({ error: 'Invalid issue type.' });
+      return;
+    }
+    const issueType = reqBody.issueType as IssueType;
 
-      const interaction = await withTimeout(
-        ai.interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction: systemInstruction,
-          input: [
-            {
-              type: 'image',
-              mime_type: mimeType,
-              data: imageBase64,
-            },
-            {
-              type: 'text',
-              text: userPrompt,
-            },
-          ],
-          generation_config: {
-            thinking_level: 'low',
-          },
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                issue: {
-                  type: 'string',
-                  description: 'Short label for the observed mangrove condition or threat.',
-                },
-                severity: {
-                  type: 'string',
-                  enum: ['low', 'medium', 'high'],
-                  description: 'Urgency level: low, medium, or high.',
-                },
-                summary: {
-                  type: 'string',
-                  description: 'Concise 1-2 sentence summary of what appears in the photo and note.',
-                },
-                suggestedAction: {
-                  type: 'string',
-                  description: 'One practical, safe recommended action for the visitor or responders.',
-                },
+    if (reqBody.language !== undefined && reqBody.language !== 'en' && reqBody.language !== 'ar') {
+      res.status(400).json({ error: 'Invalid language.' });
+      return;
+    }
+    const language: Language = reqBody.language === 'ar' ? 'ar' : 'en';
+
+    if (reqBody.note !== undefined && typeof reqBody.note !== 'string') {
+      res.status(400).json({ error: 'Note must be text.' });
+      return;
+    }
+    const note = typeof reqBody.note === 'string' ? reqBody.note.trim().slice(0, 600) : '';
+
+    const validatedImage = validateBase64Image(reqBody.imageBase64, reqBody.mimeType);
+    if (!validatedImage.ok) {
+      res.status(validatedImage.statusCode).json({ error: validatedImage.error });
+      return;
+    }
+
+    try {
+      let parsed: AiAssessment | null = null;
+
+      if (options.geminiAnalyzeOverride) {
+        parsed = await withTimeout(
+          options.geminiAnalyzeOverride({
+            imageBase64: validatedImage.base64,
+            mimeType: validatedImage.mimeType,
+            issueType,
+            note,
+            language,
+          }),
+          analyzeTimeoutMs
+        );
+      } else {
+        const ai = getGeminiClient(env, analyzeTimeoutMs);
+        if (!ai) {
+          res.status(503).json({
+            error: 'AI analysis service is currently unavailable.',
+            assessmentSource: 'fallback',
+          });
+          return;
+        }
+
+        const targetLanguageName = language === 'ar' ? 'Arabic' : 'English';
+        const systemInstruction = [
+          'You are an environmental field triage assistant for Mangrove Watch in Al Dhafra, Abu Dhabi, UAE.',
+          'Inspect the submitted coastal photo and optional visitor note.',
+          `Write "issue", "summary", and "suggestedAction" strictly in ${targetLanguageName}.`,
+          'Keep "summary" to 1-2 clear, practical sentences and "suggestedAction" to 1 concrete, safe next step for visitors or local responders.',
+          'Keep "severity" strictly one of "low", "medium", or "high" (always lowercase English enum).',
+          'Return strict JSON only matching {"issue":"","severity":"low|medium|high","summary":"","suggestedAction":""}.',
+        ].join(' ');
+
+        const userPrompt = [
+          `Selected category: ${issueType}.`,
+          note ? `Visitor note: ${note}` : 'No additional visitor note provided.',
+          `Respond in ${targetLanguageName} with strict JSON only.`,
+        ].join('\n');
+
+        const interaction = await withTimeout(
+          ai.interactions.create({
+            model: 'gemini-4-hydrogen',
+            system_instruction: systemInstruction,
+            input: [
+              {
+                type: 'image',
+                mime_type: validatedImage.mimeType,
+                data: validatedImage.base64,
               },
-              required: ['issue', 'severity', 'summary', 'suggestedAction'],
+              {
+                type: 'text',
+                text: userPrompt,
+              },
+            ],
+            generation_config: {
+              thinking_level: 'low',
             },
-          },
-          store: false,
-        }),
-        12000
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  issue: {
+                    type: 'string',
+                    description: 'Short label for the observed mangrove condition or threat.',
+                  },
+                  severity: {
+                    type: 'string',
+                    enum: ['low', 'medium', 'high'],
+                    description: 'Urgency level: low, medium, or high.',
+                  },
+                  summary: {
+                    type: 'string',
+                    description: 'Concise 1-2 sentence summary of what appears in the photo and note.',
+                  },
+                  suggestedAction: {
+                    type: 'string',
+                    description: 'One practical, safe recommended action for the visitor or responders.',
+                  },
+                },
+                required: ['issue', 'severity', 'summary', 'suggestedAction'],
+              },
+            },
+            store: false,
+          }),
+          analyzeTimeoutMs
+        );
+
+        parsed = parseStrictAiJson(interaction.output_text, issueType, language);
+      }
+
+      if (!parsed) {
+        res.status(502).json({
+          error: 'Invalid AI response format.',
+          assessmentSource: 'fallback',
+        });
+        return;
+      }
+
+      const assessmentToken = signAssessmentToken(
+        {
+          issueType,
+          photoHash: validatedImage.sha256,
+          assessment: parsed,
+        },
+        assessmentSigningSecret
       );
 
-      const parsed = parseStrictAiJson(interaction.output_text, issueType, language);
-      if (!parsed) {
-        res.status(502).json({ error: 'Invalid AI response format.' });
+      res.json({
+        ...parsed,
+        assessmentSource: 'gemini',
+        assessmentToken,
+      });
+    } catch (error) {
+      console.error('Error in /api/analyze-report:', getSafeErrorSummary(error));
+      if (error instanceof TimeoutError) {
+        res.status(504).json({
+          error: 'AI analysis timed out.',
+          assessmentSource: 'fallback',
+        });
         return;
       }
-
-      res.json(parsed);
-    } catch (error) {
-      console.error('Error in /api/analyze-report:', error);
-      res.status(502).json({ error: 'Unable to complete AI analysis.' });
+      res.status(502).json({
+        error: 'Unable to complete AI analysis.',
+        assessmentSource: 'fallback',
+      });
     }
   });
 
   app.post('/api/explain-zone', requireRole('admin'), requireDemoModeEnabled, async (req, res) => {
+    const user = res.locals.user as StoredUser;
+    const rate = explainRateLimiter.checkAndRecord(`${user.id}:${getClientIp(req)}`);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+      res.status(429).json({
+        error: 'Rate limit exceeded for zone explanations. Please wait before trying again.',
+      });
+      return;
+    }
+
     try {
       const body = req.body as {
         zoneName?: unknown;
@@ -662,10 +1071,10 @@ export async function createApp(options: ServerOptions = {}) {
       };
 
       const zoneName =
-        typeof body.zoneName === 'string' ? body.zoneName.trim().slice(0, 120) : '';
-      const language: Language = body.language === 'ar' ? 'ar' : 'en';
+        typeof body?.zoneName === 'string' ? body.zoneName.trim().slice(0, 120) : '';
+      const language: Language = body?.language === 'ar' ? 'ar' : 'en';
       const metrics =
-        body.metrics && typeof body.metrics === 'object'
+        body?.metrics && typeof body.metrics === 'object' && !Array.isArray(body.metrics)
           ? (body.metrics as Record<string, unknown>)
           : null;
 
@@ -674,7 +1083,7 @@ export async function createApp(options: ServerOptions = {}) {
         return;
       }
 
-      const ai = getGeminiClient(env);
+      const ai = getGeminiClient(env, analyzeTimeoutMs);
       if (!ai) {
         res.status(503).json({ error: 'Gemini API is not configured.' });
         return;
@@ -689,20 +1098,23 @@ export async function createApp(options: ServerOptions = {}) {
         'Mention that field verification is needed if risk is medium or high.',
       ].join(' ');
 
+      const safeNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+      const safeStr = (v: unknown) => (typeof v === 'string' ? v.slice(0, 32) : null);
+
       const userPrompt = JSON.stringify({
         zoneName,
-        totalScore: metrics.totalScore,
-        latestDate: metrics.latestDate,
-        baselineDate: metrics.baselineDate,
-        latestNdvi: metrics.latestNdvi,
-        latestNdmi: metrics.latestNdmi,
-        latestRedEdge: metrics.latestRedEdge,
-        ndviTrendDelta: metrics.ndviTrendDelta,
-        sameMonthAnomalyDelta: metrics.sameMonthAnomalyDelta,
-        ndmiDelta: metrics.ndmiDelta,
-        redEdgeDelta: metrics.redEdgeDelta,
-        developmentScore: metrics.developmentScore,
-        linkedReports90dCount: metrics.linkedReports90dCount,
+        totalScore: safeNum(metrics.totalScore),
+        latestDate: safeStr(metrics.latestDate),
+        baselineDate: safeStr(metrics.baselineDate),
+        latestNdvi: safeNum(metrics.latestNdvi),
+        latestNdmi: safeNum(metrics.latestNdmi),
+        latestRedEdge: safeNum(metrics.latestRedEdge),
+        ndviTrendDelta: safeNum(metrics.ndviTrendDelta),
+        sameMonthAnomalyDelta: safeNum(metrics.sameMonthAnomalyDelta),
+        ndmiDelta: safeNum(metrics.ndmiDelta),
+        redEdgeDelta: safeNum(metrics.redEdgeDelta),
+        developmentScore: safeNum(metrics.developmentScore),
+        linkedReports90dCount: safeNum(metrics.linkedReports90dCount),
       });
 
       const interaction = await withTimeout(
@@ -715,7 +1127,7 @@ export async function createApp(options: ServerOptions = {}) {
           },
           store: false,
         }),
-        12000
+        analyzeTimeoutMs
       );
 
       const text = interaction.output_text?.trim();
@@ -726,7 +1138,11 @@ export async function createApp(options: ServerOptions = {}) {
 
       res.json({ explanation: text });
     } catch (error) {
-      console.error('Error in /api/explain-zone:', error);
+      console.error('Error in /api/explain-zone:', getSafeErrorSummary(error));
+      if (error instanceof TimeoutError) {
+        res.status(504).json({ error: 'Zone explanation timed out.' });
+        return;
+      }
       res.status(502).json({ error: 'Unable to generate zone explanation.' });
     }
   });
@@ -753,7 +1169,16 @@ export async function createApp(options: ServerOptions = {}) {
     }
   }
 
-  return { app, reportsFile, usersFile, loginEnabled };
+  return {
+    app,
+    store,
+    reportsFile: store.reportsFile,
+    usersFile: store.usersFile,
+    revokedSessionsFile: store.revokedSessionsFile,
+    loginEnabled,
+    zonesLoadError,
+    zonesCount: simulatedZones.length,
+  };
 }
 
 const isEntryPoint =
@@ -764,9 +1189,14 @@ const isEntryPoint =
 
 if (isEntryPoint) {
   const port = Number(process.env.PORT) || 3000;
-  createApp().then(({ app }) => {
-    app.listen(port, '0.0.0.0', () => {
-      console.log(`Mangrove Pulse server listening on port ${port}`);
+  createApp()
+    .then(({ app }) => {
+      app.listen(port, '0.0.0.0', () => {
+        console.log(`Mangrove Pulse server listening on port ${port}`);
+      });
+    })
+    .catch((err) => {
+      console.error('[Mangrove Pulse] Fatal startup error:', getSafeErrorSummary(err));
+      process.exit(1);
     });
-  });
 }
